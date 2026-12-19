@@ -158,7 +158,7 @@ const LANDINGS_KEPT: usize = 16;
 
 /// The clips that landed lately, for a save the worker begins following only after its clip
 /// landed (it saw the save key's press late): when, which file, whether it was surely another
-/// save's or given to one, and whether it plays.
+/// save's or which save it was given to, and whether it plays.
 #[derive(Debug, Default)]
 pub struct Landings(Vec<Landing>);
 
@@ -168,8 +168,9 @@ struct Landing {
     path: PathBuf,
     /// Its file was there before the save waiting then was asked for.
     older: bool,
-    /// Given to a save: the one waiting when it landed, or one that began after.
-    given: bool,
+    /// The save (by its press) it was given to: the one waiting when it landed, or one that
+    /// began after.
+    given: Option<Instant>,
     /// Reported saved, or found and checked to play (`checked`).
     plays: bool,
 }
@@ -179,13 +180,14 @@ impl Landings {
         Landings(Vec::new())
     }
 
-    /// A clip landed `at`, `who`'s (`landed`; the waiting save's is given to it): reported, or
-    /// `found` (it plays once `checked` says so).
-    pub fn push(&mut self, at: Instant, path: &Path, who: Landed, found: bool) {
+    /// A clip landed `at`, `who`'s (`landed`; the waiting save's, pressed `waiting`, is given
+    /// to it): reported, or `found` (it plays once `checked` says so).
+    pub fn push(&mut self, at: Instant, path: &Path, who: Landed, waiting: Option<Instant>, found: bool) {
         if self.0.len() >= LANDINGS_KEPT {
             self.0.remove(0);
         }
-        self.0.push(Landing { at, path: path.to_path_buf(), older: who == Landed::Older, given: who == Landed::Ours, plays: !found });
+        let given = waiting.filter(|_| who == Landed::Ours);
+        self.0.push(Landing { at, path: path.to_path_buf(), older: who == Landed::Older, given, plays: !found });
     }
 
     /// The found clip at `path` was checked: it plays or not.
@@ -198,9 +200,13 @@ impl Landings {
     /// The clip of a save pressed `press` that landed before the save was followed: the first
     /// that landed at or after the press, plays, isn't surely an earlier save's (older, or one of
     /// the files `known` to be the save before's own) and wasn't given to a save yet. Given to it now.
-    pub fn take_since(&mut self, press: Instant, known: &Before) -> Option<PathBuf> {
-        let l = self.0.iter_mut().find(|l| l.at >= press && l.plays && !l.older && !l.given && !known.never_has(&l.path))?;
-        l.given = true;
+    /// One given to the save before, pressed `failed`, counts as not given if that save had failed
+    /// by this press: it was given only as the save still waiting, and a clip that lands after a
+    /// newer press is that press's at least as surely (OBS saves each press once, in order).
+    pub fn take_since(&mut self, press: Instant, known: &Before, failed: Option<Instant>) -> Option<PathBuf> {
+        let free = |l: &Landing| l.given.is_none() || l.given == failed;
+        let l = self.0.iter_mut().find(|l| l.at >= press && l.plays && !l.older && free(l) && !known.never_has(&l.path))?;
+        l.given = Some(press);
         Some(l.path.clone())
     }
 }
@@ -779,33 +785,60 @@ mod tests {
         let at = |ms: u64| press + Duration::from_millis(ms);
         let (a, b, c, d) = (PathBuf::from("a.mp4"), PathBuf::from("b.mp4"), PathBuf::from("c.mp4"), PathBuf::from("d.mp4"));
         let mut l = Landings::new();
-        l.push(press.checked_sub(Duration::from_millis(5)).unwrap_or(press), &a, Landed::Unknown, false);
-        l.push(at(300), &b, Landed::Older, false);
-        l.push(at(400), &c, Landed::Unknown, false);
-        l.push(at(500), &d, Landed::Unknown, false);
+        l.push(press.checked_sub(Duration::from_millis(5)).unwrap_or(press), &a, Landed::Unknown, None, false);
+        l.push(at(300), &b, Landed::Older, None, false);
+        l.push(at(400), &c, Landed::Unknown, None, false);
+        l.push(at(500), &d, Landed::Unknown, None, false);
         let mut earlier_own = Before::default();
         earlier_own.put("c.mp4".into());
-        assert_eq!(l.take_since(at(0), &earlier_own), Some(d.clone()));
-        assert_eq!(l.take_since(at(0), &earlier_own), None, "given once");
-        assert_eq!(l.take_since(at(0), &Before::default()), Some(c), "not the earlier save's after all");
-        assert_eq!(l.take_since(at(600), &Before::default()), None, "landed before that press");
-        // Given to the save waiting when it landed (press A's late clip after press B): never B's.
+        assert_eq!(l.take_since(at(0), &earlier_own, None), Some(d.clone()));
+        assert_eq!(l.take_since(at(0), &earlier_own, None), None, "given once");
+        assert_eq!(l.take_since(at(0), &Before::default(), None), Some(c), "not the earlier save's after all");
+        assert_eq!(l.take_since(at(600), &Before::default(), None), None, "landed before that press");
+        // Given to the save waiting when it landed, which hadn't failed: never B's.
         let e = PathBuf::from("e.mp4");
-        l.push(at(700), &e, Landed::Ours, false);
-        assert_eq!(l.take_since(at(600), &Before::default()), None);
+        l.push(at(700), &e, Landed::Ours, Some(press), false);
+        assert_eq!(l.take_since(at(600), &Before::default(), None), None);
         // Found: B's only once it's checked to play.
         let f = PathBuf::from("f.mp4");
-        l.push(at(800), &f, Landed::Unknown, true);
-        assert_eq!(l.take_since(at(600), &Before::default()), None, "not checked yet");
+        l.push(at(800), &f, Landed::Unknown, None, true);
+        assert_eq!(l.take_since(at(600), &Before::default(), None), None, "not checked yet");
         l.checked(&f, false);
-        assert_eq!(l.take_since(at(600), &Before::default()), None, "doesn't play");
+        assert_eq!(l.take_since(at(600), &Before::default(), None), None, "doesn't play");
         l.checked(&f, true);
-        assert_eq!(l.take_since(at(600), &Before::default()), Some(f));
+        assert_eq!(l.take_since(at(600), &Before::default(), None), Some(f));
         // Bounded: the oldest go.
         for n in 0..40 {
-            l.push(at(1000 + n), &a, Landed::Unknown, false);
+            l.push(at(1000 + n), &a, Landed::Unknown, None, false);
         }
         assert_eq!(l.0.len(), LANDINGS_KEPT);
+    }
+
+    /// Save A fails (no file at 10 s) and still waits for a late clip. The user presses again (B),
+    /// and B's clip lands before the worker begins following B: it goes to A, the save waiting
+    /// (A's popup says Clip saved, a real file). B then finds it as its own, as A had failed, so B
+    /// ends saved instead of failing at 10 s with a false Clip not saved. A clip given to A before
+    /// B's press stays A's, and one given to a save that hadn't failed is never B's.
+    #[test]
+    fn press_after_a_failed_save_finds_the_clip_it_was_given() {
+        let mut a = save();
+        assert_eq!(look(&mut a, 10, 5, 0, &[]), Step::Failed);
+        let t0 = a.at;
+        let at = |s: u64| t0 + secs(s);
+        let b = at(12);
+        let (early, clip) = (PathBuf::from("Replay a.mp4"), PathBuf::from("Replay b.mp4"));
+        let mut l = Landings::new();
+        l.push(at(11), &early, Landed::Ours, Some(a.at), false);
+        l.push(b + Duration::from_millis(300), &clip, Landed::Ours, Some(a.at), false);
+        // A's flow sees its clip landed: saved, its Save again offer goes.
+        assert_eq!(look(&mut a, 13, 6, 0, &[]), Step::Saved);
+        assert_eq!(l.take_since(b, &Before::default(), None), None, "only as given to a save that failed");
+        assert_eq!(l.take_since(b, &Before::default(), Some(a.at)), Some(clip), "B's: saved, nothing to follow");
+        assert_eq!(l.take_since(b, &Before::default(), Some(a.at)), None, "given once, and A's own clip landed before B's press");
+        // Given to a save other than the one that failed: not B's.
+        let other = PathBuf::from("Replay c.mp4");
+        l.push(at(20), &other, Landed::Ours, Some(at(1)), false);
+        assert_eq!(l.take_since(at(19), &Before::default(), Some(a.at)), None);
     }
 
     /// Never a failure while a file from the save is being written, and none at 10 s once a file

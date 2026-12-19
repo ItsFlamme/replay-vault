@@ -2,6 +2,14 @@
 
 Notable changes in each release. The app's What's new page is built from this file.
 
+## 0.2.4
+
+### Fixed
+
+- Pressing the save key again after Clip not saved no longer shows Clip not saved a second time when the new clip was saved right away.
+- When the clip length you picked doesn't fit in the memory the replay may use, Clip not saved and Save again now count the time left from the shorter length the recorder keeps, so they no longer offer a moment that's already gone.
+- A trim, share copy, GIF, montage or centered sound can no longer write over a clip you renamed to a name ending in RV-EXPORT or RV-CENTERING in capitals. Those names are now refused however they're written, and clips that already have one still show.
+
 ## 0.2.3
 
 ### Changed

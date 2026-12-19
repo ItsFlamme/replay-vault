@@ -694,12 +694,13 @@ mod tests {
         assert_eq!(r(Seen { free: false, ..proven(r"E:\Old\VALORANT\x.mp4.part", Place::Archive, 2 * DAY) }), None, "being written");
         assert_eq!(r(proven(r"D:\Clips\x.mp4.part", Place::Clips, 2 * DAY)), None, "never a .part in the clips folder");
         // Clips, recordings, montages, exports, other kinds: never, however old or proven.
-        for name in ["x.mp4", "Montage 1.mp4", "x (trim).mp4", "x.png", "x.mkv", "x.txt.part", ".mp4.part", "x.part", "centering.mp4", ".centering.mp4", "x.centering.mkv", "x.mp4.tmp", "x.centering.mp4", "rv-centering.mp4", ".rv-centering.mp4", "x.rv-centering.mkv", "x.rv-centering", "x rv-centering.mp4", "x.rv-centering.mp4.part"] {
+        for name in ["x.mp4", "Montage 1.mp4", "x (trim).mp4", "x.png", "x.mkv", "x.txt.part", ".mp4.part", "x.part", "centering.mp4", ".centering.mp4", "x.centering.mkv", "x.mp4.tmp", "x.centering.mp4", "rv-centering.mp4", ".rv-centering.mp4", "x.rv-centering.mkv", "x.rv-centering", "x rv-centering.mp4", "x.rv-centering.mp4.part", "x.RV-CENTERING.mp4", "x.Rv-Centering.mp4"] {
             for place in [Place::Clips, Place::Archive] {
                 assert_eq!(r(proven(&format!(r"D:\Clips\{name}"), place, 30 * DAY)), None, "{name} {place:?}");
             }
         }
         assert_eq!(centering_clip("Replay 1.centering.mp4"), None);
+        assert_eq!(centering_clip("Replay 1.RV-CENTERING.mp4"), None);
         assert_eq!(centering_clip("Replay 1.rv-centering.mp4").as_deref(), Some("Replay 1.mp4"));
         assert_eq!(centering_clip(&clips::centering_temp(Path::new("Replay 1.MP4")).display().to_string()).as_deref(), Some("Replay 1.mp4"));
         assert_eq!(part_of("x.MOV.part"), Some("x.MOV"));
@@ -721,8 +722,9 @@ mod tests {
         assert_eq!(r(Seen { free: false, ..free(trim, Place::Clips, 2 * DAY) }), None, "being written");
         assert_eq!(r(Seen { modified: None, ..free(trim, Place::Clips, 2 * DAY) }), None, "age unknown");
         assert_eq!(r(Seen { kind: Kind::Dir, ..free(trim, Place::Clips, 2 * DAY) }), None, "a folder");
-        // Never made as these (an .mkv, another case), or not that exact shape.
-        for name in ["x.rv-export.mkv", "x.rv-export.mov", "x.rv-export.png", "x.rv-export.MP4", ".rv-export.mp4", "rv-export.mp4", "x.rv-export", "x rv-export.mp4", "x.rv-exports.mp4", "rv-export x.mp4", "x.rv-export.mp4.part", "x.rv-export.mp4.txt", "x.mp4"] {
+        // Never made as these (an .mkv, another case), or not that exact shape. A clip renamed to
+        // a tag in capitals (before the app refused those names) stays a clip.
+        for name in ["x.RV-EXPORT.mp4", "x.Rv-Export.gif", "x.rv-export.mkv", "x.rv-export.mov", "x.rv-export.png", "x.rv-export.MP4", ".rv-export.mp4", "rv-export.mp4", "x.rv-export", "x rv-export.mp4", "x.rv-exports.mp4", "rv-export x.mp4", "x.rv-export.mp4.part", "x.rv-export.mp4.txt", "x.mp4"] {
             for place in [Place::Clips, Place::Archive] {
                 assert_eq!(r(free(&format!(r"D:\Clips\{name}"), place, 30 * DAY)), None, "{name} {place:?}");
             }

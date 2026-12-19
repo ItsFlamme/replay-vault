@@ -241,6 +241,8 @@ pub struct Plan {
     /// When the chosen clip length needs more than a quarter of the PC's RAM: the seconds that
     /// fit in `mb` instead (OBS drops the oldest part of the replay past its size cap).
     pub fits_secs: Option<u32>,
+    /// The replay length OBS is told to keep (RecRBTime): the clip length, or as long as fits.
+    pub secs: u32,
 }
 
 /// The most of the PC's RAM the replay buffer may take: a quarter, leaving the rest to the game.
@@ -269,7 +271,21 @@ pub fn plan(cfg: &Config, mon: &Monitor) -> Plan {
     let need = per_sec * cfg.buffer_secs as u64 / 8 / 1000 * 5 / 4 + 64;
     let cap = buffer_cap_mb();
     let fits_secs = (need > cap).then(|| ((cap - 64) * 4 / 5 * 1000 * 8 / per_sec) as u32);
-    Plan { base_w, base_h, out_w, out_h, fps, kbps, mb: need.min(cap), fits_secs }
+    // A length past what fits in the memory cap (settings saved before the cap, or another PC's)
+    // is kept as long as fits, so the replay time OBS is told matches what it can hold.
+    let secs = fits_secs.map_or(cfg.buffer_secs, |s| s.min(cfg.buffer_secs));
+    Plan { base_w, base_h, out_w, out_h, fps, kbps, mb: need.min(cap), fits_secs, secs }
+}
+
+/// The replay length OBS was last told to keep (`Plan::secs`), in seconds; 0 before the
+/// recorder's settings were first written.
+static REPLAY_SECS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How long the replay the recorder runs with keeps (`Plan::secs` as written by `write_config`):
+/// a moment stays in it this long after it happened. Its size cap (RecRBSize) leaves room for
+/// 25% more than the set bitrate, so it only cuts this shorter if the bitrate averages higher.
+pub fn replay_length() -> std::time::Duration {
+    std::time::Duration::from_secs(REPLAY_SECS.load(std::sync::atomic::Ordering::Relaxed).into())
 }
 
 /// The longest replay (10 s to 20 min) that fits under `buffer_cap_mb` at these settings, rounded
@@ -351,7 +367,9 @@ pub fn write_config(cfg: &Config) -> anyhow::Result<()> {
     let defaults = devices::defaults();
     // A mic muted with its key starts muted, so no unmuted moment lands in the replay.
     let mic_muted = crate::obs::MIC_MUTED.load(std::sync::atomic::Ordering::Relaxed);
-    log::write(&write_files(cfg, &portable_root(&exe), &mon, &main_root, private_stamp, &defaults, mic_muted)?);
+    let (summary, secs) = write_files(cfg, &portable_root(&exe), &mon, &main_root, private_stamp, &defaults, mic_muted)?;
+    REPLAY_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+    log::write(&summary);
     Ok(())
 }
 
@@ -454,9 +472,9 @@ fn device_sources<'a>(devices: &'a BTreeMap<String, DeviceSel>, n: usize, defaul
 }
 
 /// Writes the recorder's settings, profile and scene collection under `root`. Returns the
-/// encoder line for the app log. `private_stamp` is our private OBS's version stamp, if known;
+/// encoder line for the app log and the replay length written (`Plan::secs`). `private_stamp` is our private OBS's version stamp, if known;
 /// `defaults` are Windows' default sound devices now; `mic_muted` starts the mics muted.
-fn write_files(cfg: &Config, root: &Path, mon: &Monitor, main_root: &Path, private_stamp: Option<u64>, defaults: &devices::Defaults, mic_muted: bool) -> anyhow::Result<String> {
+fn write_files(cfg: &Config, root: &Path, mon: &Monitor, main_root: &Path, private_stamp: Option<u64>, defaults: &devices::Defaults, mic_muted: bool) -> anyhow::Result<(String, u32)> {
     let profile = root.join(r"basic\profiles").join(NAME);
     fs::create_dir_all(&profile)?;
     fs::create_dir_all(root.join(r"basic\scenes"))?;
@@ -484,10 +502,7 @@ fn write_files(cfg: &Config, root: &Path, mon: &Monitor, main_root: &Path, priva
     });
     fs::write(root.join(r"plugin_config\obs-websocket\config.json"), ws.to_string())?;
 
-    let Plan { base_w, base_h, out_w, out_h, fps, kbps, mb, fits_secs, .. } = plan(cfg, mon);
-    // A length past what fits in the memory cap (settings saved before the cap, or another PC's) is
-    // kept as long as fits, so the replay time OBS is told matches what it can hold.
-    let secs = fits_secs.map_or(cfg.buffer_secs, |s| s.min(cfg.buffer_secs));
+    let Plan { base_w, base_h, out_w, out_h, fps, kbps, mb, secs, .. } = plan(cfg, mon);
     let (encoder, enc_settings) = encoder_settings(gpu(), cfg, kbps);
     let summary = format!("Encoder: {} ({encoder}), {out_w}x{out_h} at {fps} fps, {kbps} kbps.", gpu().label());
     let mask = track_mask(cfg.track_count);
@@ -609,7 +624,7 @@ fn write_files(cfg: &Config, root: &Path, mon: &Monitor, main_root: &Path, priva
         "scene_order": [{ "name": "Replay" }], "sources": sources,
     });
     fs::write(root.join(r"basic\scenes").join(format!("{NAME}.json")), collection.to_string())?;
-    Ok(summary)
+    Ok((summary, secs))
 }
 
 /// The hidden OBS's newest log file (OBS writes one per run).
@@ -1179,7 +1194,7 @@ mod tests {
         let root = copy.join(r"config\obs-studio");
         let _ = fs::remove_dir_all(root.join("logs"));
         let mon = chosen_monitor(&cfg).expect("a monitor");
-        println!("{}", write_files(&cfg, &root, &mon, &copy.join("no-main-obs"), obs_install::last_version_stamp("33.0.1"), &devices::defaults(), false).unwrap());
+        println!("{}", write_files(&cfg, &root, &mon, &copy.join("no-main-obs"), obs_install::last_version_stamp("33.0.1"), &devices::defaults(), false).unwrap().0);
         let ws = root.join(r"plugin_config\obs-websocket\config.json");
         let mut json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&ws).unwrap()).unwrap();
         json["server_port"] = serde_json::json!(4477);
@@ -1247,8 +1262,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("replay-vault-recorder-test-{tag}"));
         let _ = fs::remove_dir_all(&root);
         cfg.folder = root.join("clips").display().to_string();
-        write_files(cfg, &root, mon, &root.join("main"), obs.and_then(obs_install::last_version_stamp), defaults, mic_muted).unwrap();
+        let (_, secs) = write_files(cfg, &root, mon, &root.join("main"), obs.and_then(obs_install::last_version_stamp), defaults, mic_muted).unwrap();
         let basic = fs::read_to_string(root.join(r"basic\profiles").join(NAME).join("basic.ini")).unwrap();
+        assert!(basic.contains(&format!("\nRecRBTime={secs}\n")), "the length returned is the one written");
         let scene = fs::read_to_string(root.join(r"basic\scenes").join(format!("{NAME}.json"))).unwrap();
         let _ = fs::remove_dir_all(&root);
         (basic, serde_json::from_str(&scene).unwrap())
@@ -1524,6 +1540,23 @@ mod tests {
         if buffer_cap_mb() >= 2048 {
             let light = Config { quality: 3, out_height: 720, fps: 30, ..Config::default() };
             assert_eq!(max_secs(&light, &test_monitor()), 1200);
+        }
+    }
+
+    /// The replay length OBS is told to keep (and that a failed save's time left counts from,
+    /// `replay_length`) is the clip length, or as long as fits under the memory cap when that's
+    /// shorter: never the longer clip length then.
+    #[test]
+    fn replay_length_is_what_fits() {
+        assert_eq!(plan(&Config { buffer_secs: 90, ..Config::default() }, &test_monitor()).secs, 90);
+        let mut big = Config { buffer_secs: 1200, quality: 0, ..Config::default() };
+        let p = plan(&big, &test_monitor());
+        if buffer_cap_mb() < 20_000 {
+            let fits = p.fits_secs.expect("capped");
+            assert!(fits < 1200);
+            assert_eq!(p.secs, fits);
+            let (basic, _) = written("capped-length", &mut big, &test_monitor());
+            assert!(basic.contains(&format!("\nRecRBTime={fits}\n")), "{basic}");
         }
     }
 

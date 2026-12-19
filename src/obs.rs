@@ -63,9 +63,12 @@ struct Press {
     before: save_flow::Before,
     /// The files the save before it saw as its own (`Landings::take_since`).
     known: save_flow::Before,
-    /// Its clip landed; how many of its found files turned out not to play.
+    /// The save before it, if that one had failed by this press (`Landings::take_since`).
+    after_failed: Option<Instant>,
+    /// Its clip landed; how many of its found files turned out not to play; it failed.
     landed: bool,
     unfinished: u32,
+    failed: bool,
 }
 
 /// A clip in the clips folder just landed at `path`: marked handled (`claim`; None if it was
@@ -81,7 +84,7 @@ fn landing(path: &std::path::Path, found: bool) -> Option<Option<Press>> {
     let Saves { press, landings } = &mut *saves;
     let open = press.as_mut().filter(|p| !p.landed && p.at.elapsed() < save_flow::WRITING_CAP);
     let who = save_flow::landed(open.as_ref().map(|p| &p.before), path);
-    landings.push(Instant::now(), path, who, found);
+    landings.push(Instant::now(), path, who, open.as_ref().map(|p| p.at), found);
     let ours = open.filter(|_| who == save_flow::Landed::Ours).map(|p| {
         p.landed |= !found;
         p.clone()
@@ -109,7 +112,7 @@ fn press_outcome(at: Instant) -> (bool, u32) {
     let mut saves = SAVES.lock().unwrap();
     let Saves { press, landings } = &mut *saves;
     let Some(p) = press.as_mut().filter(|p| p.at == at) else { return (false, 0) };
-    if !p.landed && landings.take_since(at, &p.known).is_some() {
+    if !p.landed && landings.take_since(at, &p.known, p.after_failed).is_some() {
         p.landed = true;
     }
     (p.landed, p.unfinished)
@@ -587,7 +590,7 @@ impl Saving {
     /// be this save's own, and one finished then is if OBS reports it; the save before's own files
     /// never are), and a clip that landed since the press and that no save took is this one's, so
     /// it's saved already. The caller shows the "Saving clip..." popup.
-    fn begin(&mut self, at: Instant, run: u32, game: String, cfg: Option<&Config>, send: &dyn Fn(Event)) -> Begun {
+    fn begin(&mut self, at: Instant, run: u32, game: String, send: &dyn Fn(Event)) -> Begun {
         if !save_flow::starts_new(self.flow.as_ref()) {
             log::write("A save was asked for while one is on its way; following that one.");
             return Begun::OnItsWay;
@@ -598,8 +601,11 @@ impl Saving {
         let known = self.flow.as_ref().map(|f| f.own().clone()).unwrap_or_default();
         let landed = {
             let mut saves = SAVES.lock().unwrap();
-            let landed = saves.landings.take_since(at, &known);
-            saves.press = Some(Press { at, game, file_seen: None, before: before.clone(), known, landed: landed.is_some(), unfinished: 0 });
+            // If the failed save's own late clip lands after this press, this press takes it and its own
+            // clip, when it lands, shows Clip saved with no press: two real clips, no false message.
+            let after_failed = saves.press.as_ref().filter(|p| p.failed).map(|p| p.at);
+            let landed = saves.landings.take_since(at, &known, after_failed);
+            saves.press = Some(Press { at, game, file_seen: None, before: before.clone(), known, after_failed, landed: landed.is_some(), unfinished: 0, failed: false });
             landed
         };
         if let Some(path) = landed {
@@ -608,8 +614,8 @@ impl Saving {
             log::write(&format!("The clip of this save landed before it was followed: {}", path.display()));
             return Begun::Landed;
         }
-        let buffer = Duration::from_secs(cfg.map_or(0, |c| c.buffer_secs.into()));
-        self.flow = Some(Save::new(at, run, before, buffer));
+        // What the replay really keeps, which is shorter than the clip length when that doesn't fit.
+        self.flow = Some(Save::new(at, run, before, recorder::replay_length()));
         (self.looked, self.log) = (Instant::now(), recorder::log_mark());
         Begun::New
     }
@@ -685,6 +691,10 @@ impl Saving {
     fn failed(&mut self, cfg: Option<&Config>, send: &dyn Fn(Event)) -> anyhow::Result<Option<String>> {
         let Some(flow) = self.flow.as_ref() else { return Ok(None) };
         let Stage::Failed { reason, saveable_until } = flow.stage else { return Ok(None) };
+        // Before anything else: the next press's `begin` (on this thread) then knows it failed.
+        if let Some(p) = SAVES.lock().unwrap().press.as_mut().filter(|p| p.at == flow.at) {
+            p.failed = true;
+        }
         let unsure = flow.gone_unsure();
         recorder::save_done();
         let folder = match cfg {
@@ -852,7 +862,7 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                         return Err(e);
                     }
                     // Its clip landed already: Clip saved says so (and the status line).
-                    Ok((saving.begin(at, run, game, cfg.as_ref(), &send) != Begun::Landed).then(|| "Saving clip...".into()))
+                    Ok((saving.begin(at, run, game, &send) != Begun::Landed).then(|| "Saving clip...".into()))
                 }
                 Some(Cmd::SaveKeyPressed { run, at }) => {
                     let buffer = replay_on(client.as_ref(), last_state.get().1, &send).await;
@@ -868,7 +878,7 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                     // Followed like a click on Save clip (`begin` finds a clip that landed already).
                     recorder::save_asked();
                     let game = clips::saving_folder_name();
-                    if saving.begin(at, run, game.clone(), cfg.as_ref(), &send) == Begun::New && SAVE_POPUP.load(Ordering::Relaxed) {
+                    if saving.begin(at, run, game.clone(), &send) == Begun::New && SAVE_POPUP.load(Ordering::Relaxed) {
                         toast::show_saving("Saving clip...", game, at);
                     }
                     Ok(None)
@@ -1213,7 +1223,13 @@ fn center_clip(path: &std::path::Path, energy: &[(f64, f64)]) {
         return;
     }
     // Under a name the clip list never shows, so a copy a crash leaves is never taken for a clip.
+    // Claimed first, as the writer writes over a file at its name: one that's there (a clip
+    // renamed to it in capitals is the same file to Windows) is left as it is, and so is the clip.
     let tmp = crate::clips::centering_temp(path);
+    if let Err(e) = crate::clips::claim(&tmp) {
+        log::write(&format!("Didn't center a clip's sound, kept it as saved: couldn't make {} ({e})", tmp.display()));
+        return;
+    }
     // rename replaces the original in one step on Windows, so there's never a moment with neither.
     // Something can hold the new clip for a moment (antivirus, Explorer's thumbnails), so retry.
     let swap = || {
@@ -1230,7 +1246,9 @@ fn center_clip(path: &std::path::Path, energy: &[(f64, f64)]) {
     };
     match media::center(path, &tmp, energy, MIC_MIXED.load(Ordering::Relaxed)).and_then(|fixed| if fixed { Ok(swap().map(|()| true)?) } else { Ok(false) }) {
         Ok(true) => log::write(&format!("Centered a clip's sound (one side was louder): {}", path.display())),
-        Ok(false) => {}
+        Ok(false) => {
+            let _ = std::fs::remove_file(&tmp);
+        }
         Err(e) => {
             if path.exists() {
                 let _ = std::fs::remove_file(&tmp);
@@ -1722,5 +1740,26 @@ mod tests {
             assert!(got.is_none() || got.as_deref().is_some_and(|p| p.contains("no sound")), "{}: {got:?}", c.path.display());
             println!("{}: {got:?}", c.path.display());
         }
+    }
+
+    /// Centering never writes over or removes a file already at its hidden name (one named the
+    /// same in capitals, as a clip renamed so before 0.2.4 can be, is the same file to Windows):
+    /// the clip is kept as saved. With nothing in the way, a centering that fails leaves nothing.
+    #[test]
+    fn centering_leaves_a_file_at_its_hidden_name() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-centering-claim-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (clip, mine) = (dir.join("Ace.mp4"), dir.join("Ace.RV-CENTERING.mp4"));
+        std::fs::write(&clip, b"not a video").unwrap();
+        std::fs::write(&mine, b"my clip").unwrap();
+        // One side well down: centering would rewrite it.
+        super::center_clip(&clip, &[(100.0, 25.0)]);
+        assert_eq!(std::fs::read(&mine).unwrap(), b"my clip");
+        assert_eq!(std::fs::read(&clip).unwrap(), b"not a video");
+        std::fs::remove_file(&mine).unwrap();
+        super::center_clip(&clip, &[(100.0, 25.0)]);
+        assert_eq!(std::fs::read(&clip).unwrap(), b"not a video");
+        assert!(!crate::clips::centering_temp(&clip).exists(), "its own claim is removed");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

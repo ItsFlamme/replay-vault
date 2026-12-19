@@ -3454,7 +3454,7 @@ mod tests {
             app
         });
         h.run();
-        let item = "Saving a clip shows Saving clip... with the game as soon as the app sees the click or the save key, until Clip saved replaces it.";
+        let item = "Pressing the save key again after Clip not saved no longer shows Clip not saved a second time when the new clip was saved right away.";
         assert!(h.query_by_label(item).is_some());
         h.get_by_label_contains("(this version)").click();
         // Past the closing animation.

@@ -133,11 +133,29 @@ pub(crate) fn is_app_temp(name: &str) -> bool {
     app_temp_of(name).is_some()
 }
 
-/// Whether `path`'s name is an app temp's (`is_app_temp`). Every name the app gives a clip or lets
-/// the user give one (`rename`, `move_into`, `copy_name`, `montage_name`) is checked against it, so
-/// a clip is never hidden from the list or taken for a leftover.
+/// Whether `path`'s name is an app temp's (`is_app_temp`) in any case. Every name the app gives a
+/// clip or lets the user give one (`rename`, `move_into`, `copy_name`, `montage_name`) is checked
+/// against it, so a clip is never hidden from the list or taken for a leftover, and never has a
+/// name Windows takes for an export's or centering's own (it doesn't tell names apart by case).
+/// `list` and the tidy-up still go by the exact name: a clip renamed so before stays a clip.
 fn temp_named(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()).is_some_and(is_app_temp)
+    // Upper case first, as Windows compares names, then lower, as the tags are written.
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_app_temp(&n.to_uppercase().to_lowercase()))
+}
+
+/// Whether `dest` is a new app temp's name (`temp_named`) for the file now at `old`. A clip named
+/// so before such names were refused keeps its own name, in any case, as long as the list still
+/// shows it under that name: nothing new is made with it.
+fn new_temp_name(dest: &Path, old: &Path) -> bool {
+    let folded = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_uppercase().to_lowercase());
+    let shown = !dest.file_name().and_then(|n| n.to_str()).is_some_and(is_app_temp);
+    temp_named(dest) && !(shown && folded(dest) == folded(old))
+}
+
+/// Makes an empty file at `path` for a job to write in, failing if anything is there already
+/// (under its name in any case), so a file the job didn't make is never written over or removed.
+pub(crate) fn claim(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path).map(drop)
 }
 
 /// The folder name for whatever is in front (by its window title only; the game's process is
@@ -194,7 +212,7 @@ pub fn rename(path: &Path, name: &str) -> anyhow::Result<PathBuf> {
     }
     anyhow::ensure!(!stem.is_empty(), "the name can't be empty");
     let dest = path.with_file_name(format!("{stem}{ext}"));
-    anyhow::ensure!(!temp_named(&dest), "that name is kept for the app's own files. Pick another.");
+    anyhow::ensure!(!new_temp_name(&dest, path), "that name is kept for the app's own files. Pick another.");
     // Only the case changing is the same file to Windows.
     let same = dest.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase();
     if dest == path {
@@ -237,7 +255,7 @@ pub fn move_into(path: &Path, dir: &Path, prefix: &str) -> std::io::Result<PathB
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let dest = (1..)
         .map(|n| dir.join(if n == 1 { format!("{stem}{ext}") } else { format!("{stem} ({n}){ext}") }))
-        .find(|p| !p.exists() && !temp_named(p))
+        .find(|p| !p.exists() && !new_temp_name(p, path))
         .unwrap();
     let (started, mut tries) = (std::time::Instant::now(), 0);
     loop {
@@ -1802,13 +1820,23 @@ fn free_name(p: &Path) -> bool {
 /// free name. Something can hold the new file for a moment (antivirus, Explorer's thumbnails), so
 /// that's retried for about 5 s; held longer, the whole file is kept under its hidden name and the
 /// error says where (`kept_note`). On any other failure the hidden file is removed. Returns the
-/// name it got.
+/// name it got. The hidden file is claimed (`claim`) before `make` writes there, as Windows'
+/// writer writes over whatever is at its name: a file already there (a clip renamed to that name
+/// in capitals is the same file to Windows) stays as it is, and the export takes the next name.
 pub(crate) fn make_export(pick: impl Fn() -> PathBuf, make: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<PathBuf> {
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_SHARING_VIOLATION};
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     use windows::core::{HRESULT, HSTRING};
     let mut out = pick();
-    let tmp = export_temp(&out);
+    let mut tmp = export_temp(&out);
+    // `pick` counts a name whose hidden file is there as taken, so the next one is another.
+    let mut claims = 0;
+    while let Err(e) = claim(&tmp) {
+        anyhow::ensure!(e.kind() == std::io::ErrorKind::AlreadyExists && claims < 10, "couldn't start the new file {}: {e}", tmp.display());
+        claims += 1;
+        out = pick();
+        tmp = export_temp(&out);
+    }
     let is = |e: &windows::core::Error, codes: &[windows::Win32::Foundation::WIN32_ERROR]| codes.iter().any(|c| e.code() == HRESULT::from_win32(c.0));
     let mut keep = false;
     let named = make(&tmp).and_then(|()| {
@@ -1953,13 +1981,14 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("instant-replay-export-temps-{}", crate::config::random_hex()));
         std::fs::create_dir_all(dir.join("VALORANT")).unwrap();
-        for f in ["Ace.mp4", "Ace (trim).rv-export.mp4", "Ace.rv-centering.mp4", r"VALORANT\b.mp4", r"VALORANT\b (GIF).rv-export.gif", r"VALORANT\b.rv-centering.mp4", r"VALORANT\b.centering.mp4"] {
+        for f in ["Ace.mp4", "Ace (trim).rv-export.mp4", "Ace.rv-centering.mp4", r"VALORANT\b.mp4", r"VALORANT\b (GIF).rv-export.gif", r"VALORANT\b.rv-centering.mp4", r"VALORANT\b.centering.mp4", "Up.RV-EXPORT.mp4", r"VALORANT\Up.Rv-Centering.mp4"] {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
-        // The old centering name stays listed: it may be starred or shared.
+        // The old centering name stays listed: it may be starred or shared. So do clips renamed
+        // to a tag in capitals before such names were refused.
         let mut listed: Vec<String> = list(&dir.display().to_string(), 10).into_iter().map(|c| c.name).collect();
         listed.sort();
-        assert_eq!(listed, ["Ace.mp4", "b.centering.mp4", "b.mp4"]);
+        assert_eq!(listed, ["Ace.mp4", "Up.RV-EXPORT.mp4", "Up.Rv-Centering.mp4", "b.centering.mp4", "b.mp4"]);
         assert_eq!(copy_name(&dir.join("Ace.mp4"), "trim").file_name().unwrap(), "Ace (trim 2).mp4");
         assert_eq!(copy_name(&dir.join(r"VALORANT\b.gif"), "GIF").file_name().unwrap(), "b (GIF 2).gif");
         let now = SystemTime::now();
@@ -1968,20 +1997,31 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A clip can't be renamed to an app temp's name, with either tag, typed with or without the
-    /// extension: it would vanish from the list and be taken for a leftover.
+    /// A clip can't be renamed to an app temp's name, with either tag in any case (Windows takes
+    /// those for the same name), typed with or without the extension: it would vanish from the
+    /// list and be taken for a leftover, or be written over by an export or centering.
     #[test]
     fn rename_refuses_app_temp_names() {
         let dir = std::env::temp_dir().join(format!("instant-replay-rename-temp-{}", crate::config::random_hex()));
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("Ace.mp4");
         std::fs::write(&clip, b"x").unwrap();
-        for typed in ["Ace.rv-export", "Ace.rv-export.mp4", "Ace.rv-centering", "Ace.rv-centering.MP4"] {
+        for typed in ["Ace.rv-export", "Ace.rv-export.mp4", "Ace.rv-centering", "Ace.rv-centering.MP4", "Ace.RV-EXPORT", "Ace.Rv-Export.MP4", "Ace.RV-CENTERING", "Ace.rv-centerıng"] {
             let e = rename(&clip, typed).unwrap_err();
             assert_eq!(e.to_string(), "that name is kept for the app's own files. Pick another.", "{typed}");
             assert!(clip.exists(), "{typed}");
         }
         assert_eq!(rename(&clip, "Ace rv-export").unwrap(), dir.join("Ace rv-export.mp4"), "only the exact shape is kept");
+        // A clip named with a tag in capitals before such names were refused keeps its name, and
+        // may change its case, but never to the hidden lower-case name or to another tagged one.
+        let up = dir.join("Up.RV-EXPORT.mp4");
+        std::fs::write(&up, b"x").unwrap();
+        assert_eq!(rename(&up, "Up.RV-EXPORT").unwrap(), up, "unchanged");
+        let cased = rename(&up, "Up.Rv-Export").unwrap();
+        assert_eq!(cased.file_name().unwrap(), "Up.Rv-Export.mp4");
+        for typed in ["Up.rv-export", "Other.RV-EXPORT", "Up.RV-CENTERING"] {
+            assert_eq!(rename(&cased, typed).unwrap_err().to_string(), "that name is kept for the app's own files. Pick another.", "{typed}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2002,6 +2042,10 @@ mod tests {
         let moved = move_into(&odd, &to, "").unwrap();
         assert_eq!(moved, to.join("x.rv-export (2).mp4"));
         assert!(!is_app_temp(&moved.file_name().unwrap().to_string_lossy()));
+        // One named with a tag in capitals before such names were refused keeps its name.
+        let up = from.join("Up.RV-EXPORT.mp4");
+        std::fs::write(&up, b"x").unwrap();
+        assert_eq!(move_into(&up, &to, "").unwrap(), to.join("Up.RV-EXPORT.mp4"));
         std::fs::remove_dir_all(&from).unwrap();
         std::fs::remove_dir_all(&to).unwrap();
     }
@@ -2044,6 +2088,40 @@ mod tests {
         assert_eq!(std::fs::read(&second).unwrap(), b"other", "never replaced");
         assert_eq!(std::fs::read(&out).unwrap(), b"new", "never replaced");
         assert!(!export_temp(&second).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An export never writes over or removes a file already at its hidden name, here a clip named
+    /// so in capitals (the same file to Windows) after the export's name was picked: it takes the
+    /// next free name, and one that fails removes only its own file.
+    #[test]
+    fn exports_never_write_over_a_file_at_their_hidden_name() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-export-claim-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("Ace.mp4");
+        let mine = dir.join("Ace (trim).RV-EXPORT.mp4");
+        std::fs::write(&mine, b"my clip").unwrap();
+        let stale = std::cell::Cell::new(true);
+        // The first pick was made before that file was there.
+        let pick = || if stale.replace(false) { dir.join("Ace (trim).mp4") } else { copy_name(&src, "trim") };
+        let got = make_export(pick, |tmp| {
+            assert_eq!(tmp, export_temp(&dir.join("Ace (trim 2).mp4")));
+            std::fs::write(tmp, b"new")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, dir.join("Ace (trim 2).mp4"));
+        assert_eq!(std::fs::read(&got).unwrap(), b"new");
+        assert_eq!(std::fs::read(&mine).unwrap(), b"my clip");
+        stale.set(true);
+        let e = make_export(pick, |tmp| {
+            std::fs::write(tmp, b"half")?;
+            anyhow::bail!("cut short")
+        });
+        assert_eq!(e.unwrap_err().to_string(), "cut short");
+        assert_eq!(std::fs::read(&mine).unwrap(), b"my clip");
+        assert!(!export_temp(&dir.join("Ace (trim 3).mp4")).exists());
+        assert!(list(&dir.display().to_string(), 10).iter().any(|c| c.path == mine), "still a clip");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
