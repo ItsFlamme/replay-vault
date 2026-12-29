@@ -945,12 +945,13 @@ mod tests {
         let _ = fs::remove_file(&fake);
     }
 
-    /// netsh answers "no rule" without admin rights (our rule isn't on a dev PC until added).
+    /// netsh answers "no rule" without admin rights (our rule isn't on a dev PC until added), and
+    /// never waits for anyone. A busy build server can take several seconds over it.
     #[test]
     fn firewall_check_runs_without_admin() {
         let started = std::time::Instant::now();
         let _ = firewall_rule_exists();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 
     /// The rule counts only for the program it names; netsh's field names change with the Windows

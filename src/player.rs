@@ -737,9 +737,13 @@ mod tests {
         unsafe { _ = DestroyWindow(parent) };
     }
 
-    /// Plays a made-up clip with three tone tracks.
+    /// Plays a made-up clip with three tone tracks. Needs a playback device, which a build server
+    /// doesn't have.
     #[test]
     fn plays_a_clip_and_lets_go_of_it() {
+        if !has_playback_device() {
+            return eprintln!("skipped: no playback device");
+        }
         let copy = crate::media::tests::tone_clip("instant-replay-player-test.mp4");
         let expected = crate::media::duration(&copy).unwrap();
         let parent = hidden_window();
@@ -762,7 +766,7 @@ mod tests {
             let heard = f64::from_bits(a.shared.heard.load(Ordering::Relaxed));
             assert!((heard - pos).abs() < 0.25, "our sound is at {heard}, the video at {pos}");
         } else {
-            assert_eq!(p.audio_tracks(), 0, "our sound didn't start (see app.log)");
+            panic!("our sound didn't start (see app.log)");
         }
         p.seek(1.0);
         std::thread::sleep(Duration::from_millis(300));
@@ -842,6 +846,14 @@ mod tests {
         std::fs::rename(&copy, &moved).expect("the clip is still locked after drop");
         std::fs::remove_file(&moved).unwrap();
         unsafe { _ = DestroyWindow(parent) };
+    }
+
+    fn has_playback_device() -> bool {
+        unsafe {
+            _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            devices.GetDefaultAudioEndpoint(eRender, eConsole).is_ok()
+        }
     }
 
     /// Handles this thread's window messages for `ms`, as the app's own window loop does.

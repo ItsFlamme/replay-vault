@@ -2,7 +2,7 @@
 
 Notable changes in each release. The app's What's new page is built from this file.
 
-## 0.3.0
+## 0.3.1
 
 ### New
 
