@@ -2,9 +2,10 @@
 //! app) and the uninstaller asking the app to quit. The main window never hears of either (winit
 //! doesn't pass them on), so a hidden window of its own, on its own thread, listens for them. It's
 //! an ordinary top-level window that's never shown: message-only windows don't get the end of
-//! the session, nor display changes, which it passes on too.
+//! the session, nor display changes, which it passes on too, like the PC going to sleep and waking.
 
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Power::RegisterSuspendResumeNotification;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -27,6 +28,12 @@ pub enum Notice {
     /// out) settled, or it's time for the periodic look that catches HDR being turned on or off,
     /// which doesn't always send one.
     Displays,
+    /// The PC goes to sleep or hibernates, and it woke.
+    Suspended,
+    Resumed,
+    /// It has been awake for `WAKE_SETTLE_MS`, with no monitor coming or going for as long. A look at
+    /// the monitors follows.
+    Woke,
 }
 
 /// A burst of display changes (Windows sends several while it rearranges the monitors) is passed
@@ -34,8 +41,19 @@ pub enum Notice {
 const DISPLAYS_SETTLE_MS: u32 = 2000;
 /// How often `Notice::Displays` comes without a display change.
 const DISPLAYS_LOOK_MS: u32 = 60_000;
+/// Monitors and USB devices take a few seconds to come back after the PC woke. In modern standby it
+/// also wakes for a moment again and again: asleep before this, that wake is passed over.
+const WAKE_SETTLE_MS: u32 = 5000;
 const SETTLE_TIMER: usize = 1;
 const LOOK_TIMER: usize = 2;
+const WAKE_TIMER: usize = 3;
+
+thread_local! {
+    /// On the window's thread: the PC woke and hasn't settled, so its monitors aren't looked at yet.
+    static WAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// It went to sleep, and Windows hasn't said that it woke.
+    static ASLEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Starts the window. `on` runs on its thread with each notice. For `Notice::Quit` at the end of a
 /// session Windows waits for it, showing why while it takes a while, and ends the app once it
@@ -56,6 +74,11 @@ unsafe fn run(on: fn(Notice), tx: std::sync::mpsc::Sender<Option<isize>>) {
         };
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, on as usize as isize);
         SetTimer(Some(hwnd), LOOK_TIMER, DISPLAYS_LOOK_MS, None);
+        // On a PC with modern standby only a window that asked hears of sleep; on others it hears
+        // twice, which changes nothing. Until the app closes, so it's never taken back.
+        if let Err(e) = RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE) {
+            crate::log::write(&format!("May not notice the PC going to sleep: {e}"));
+        }
         let _ = tx.send(Some(hwnd.0 as isize));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -93,7 +116,52 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             // Sent to every top-level window. Setting the timer again restarts its wait.
             WM_DISPLAYCHANGE => {
-                SetTimer(Some(hwnd), SETTLE_TIMER, DISPLAYS_SETTLE_MS, None);
+                if WAKING.get() {
+                    SetTimer(Some(hwnd), WAKE_TIMER, WAKE_SETTLE_MS, None);
+                } else {
+                    SetTimer(Some(hwnd), SETTLE_TIMER, DISPLAYS_SETTLE_MS, None);
+                }
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST => {
+                let what = match wparam.0 as u32 {
+                    PBT_APMSUSPEND => {
+                        WAKING.set(false);
+                        ASLEEP.set(true);
+                        let _ = KillTimer(Some(hwnd), WAKE_TIMER);
+                        Some(Notice::Suspended)
+                    }
+                    // The first is sent at every wake. The other only says that somebody is there, maybe
+                    // long after: it's a wake when the first never came.
+                    word if word == PBT_APMRESUMEAUTOMATIC || (word == PBT_APMRESUMESUSPEND && ASLEEP.get()) => {
+                        WAKING.set(true);
+                        ASLEEP.set(false);
+                        SetTimer(Some(hwnd), WAKE_TIMER, WAKE_SETTLE_MS, None);
+                        Some(Notice::Resumed)
+                    }
+                    _ => None,
+                };
+                if let Some(what) = what
+                    && let Some(on) = on()
+                {
+                    on(what);
+                }
+                LRESULT(1)
+            }
+            WM_TIMER if wparam.0 == WAKE_TIMER => {
+                let _ = KillTimer(Some(hwnd), WAKE_TIMER);
+                WAKING.set(false);
+                if let Some(on) = on() {
+                    on(Notice::Woke);
+                    on(Notice::Displays);
+                }
+                LRESULT(0)
+            }
+            // Looked at once the PC has settled.
+            WM_TIMER if WAKING.get() => {
+                if wparam.0 == SETTLE_TIMER {
+                    let _ = KillTimer(Some(hwnd), SETTLE_TIMER);
+                }
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == SETTLE_TIMER || wparam.0 == LOOK_TIMER => {
@@ -179,6 +247,45 @@ mod tests {
         assert!(waited >= Duration::from_millis(2500), "2 s after the last of them: {waited:?}");
         std::thread::sleep(Duration::from_millis(2500));
         assert_eq!(*DISPLAY_CALLS.lock().unwrap(), [Notice::Displays], "once for the burst");
+    }
+
+    static POWER_CALLS: std::sync::Mutex<Vec<Notice>> = std::sync::Mutex::new(Vec::new());
+
+    fn record_power(n: Notice) {
+        POWER_CALLS.lock().unwrap().push(n);
+    }
+
+    /// Sleep and wake are passed on as they come; "woke" follows once, 5 s after the last wake or
+    /// display change, with one look at the monitors, and not when the PC slept again before that.
+    /// Somebody coming back later isn't a wake, unless Windows never told of one. Sent to this test's own window only: the PC doesn't
+    /// sleep.
+    #[test]
+    fn a_wake_settles_first() {
+        use std::time::{Duration, Instant};
+        let hwnd = watch(record_power).expect("the window");
+        let power = |what: u32| assert_eq!(unsafe { SendMessageW(hwnd, WM_POWERBROADCAST, Some(WPARAM(what as usize)), Some(LPARAM(0))) }.0, 1);
+        power(PBT_APMSUSPEND);
+        power(PBT_APMRESUMEAUTOMATIC);
+        power(PBT_APMSUSPEND);
+        std::thread::sleep(Duration::from_millis(5500));
+        assert_eq!(POWER_CALLS.lock().unwrap().drain(..).collect::<Vec<_>>(), [Notice::Suspended, Notice::Resumed, Notice::Suspended], "asleep again");
+        power(PBT_APMRESUMEAUTOMATIC);
+        std::thread::sleep(Duration::from_millis(1500));
+        // A monitor is back.
+        unsafe { SendMessageW(hwnd, WM_DISPLAYCHANGE, Some(WPARAM(32)), Some(LPARAM(0))) };
+        let start = Instant::now();
+        while POWER_CALLS.lock().unwrap().len() < 3 && start.elapsed() < Duration::from_secs(9) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(start.elapsed() >= Duration::from_millis(4500), "{:?}", start.elapsed());
+        power(PBT_APMRESUMESUSPEND);
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(POWER_CALLS.lock().unwrap().drain(..).collect::<Vec<_>>(), [Notice::Resumed, Notice::Woke, Notice::Displays]);
+        // The other word is all that's heard of a wake.
+        power(PBT_APMSUSPEND);
+        power(PBT_APMRESUMESUSPEND);
+        std::thread::sleep(Duration::from_millis(6000));
+        assert_eq!(*POWER_CALLS.lock().unwrap(), [Notice::Suspended, Notice::Resumed, Notice::Woke, Notice::Displays]);
     }
 
     /// The window is a top-level one (so Windows sends it the end of the session; a message-only

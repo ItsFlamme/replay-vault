@@ -26,14 +26,14 @@ const GPU_KEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
 const NVIDIA_KEY: &str = r"Software\NVIDIA Corporation\Global\ShadowPlay\NVSPCAPS";
 const NVIDIA_OVERLAY: [&str; 2] = ["IsShadowPlayEnabled", "IsShadowPlayEnabledUser"];
 
-/// Whether this copy may change Game Bar, NVIDIA's overlay and AMD Software's settings.
+/// Whether this copy may change Game Bar, NVIDIA's overlay and AMD Software's settings. Tests never
+/// may.
 pub fn shared_allowed() -> bool {
-    crate::instance::current().may_change_windows_settings()
+    !cfg!(test) && crate::instance::current().may_change_windows_settings()
 }
 
-/// Tests use a file of their own, never the real record of what to give back.
 fn file() -> std::path::PathBuf {
-    if cfg!(test) { std::env::temp_dir().join("instant-replay-tweaks-test.json") } else { crate::config::dir().join("tweaks.json") }
+    crate::config::dir().join("tweaks.json")
 }
 
 /// "key|value" -> the original data (see `read`), or null if it wasn't set. A damaged file is
@@ -83,6 +83,7 @@ fn read(key: &str, value: &str) -> Value {
 }
 
 fn write(key: &str, value: &str, data: &Value) -> anyhow::Result<()> {
+    anyhow::ensure!(!cfg!(test) || key == r"Software\obs-instant-replay-test", "tests only change a key of their own");
     let (k, v) = (HSTRING::from(key), HSTRING::from(value));
     let result = if let Some(n) = data["dword"].as_u64() {
         let n = n as u32;

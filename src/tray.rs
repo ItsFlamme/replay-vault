@@ -2,7 +2,8 @@
 
 use crate::*;
 
-/// Instant replay is on, for the tray menu's Pause / Resume (its handler can't reach the app).
+/// Instant replay is on, for the tray menu's Pause / Resume (its handler can't reach the app) and
+/// auto-pause. Set on the recorder's thread (`obs::state_seen`): it's true whatever the window does.
 pub(crate) static REPLAY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The tray menu changed Start with Windows; the app's checkbox re-reads it.
@@ -103,7 +104,11 @@ pub(crate) fn make_tray(ctx: &egui::Context, cmds: Sender<Cmd>) -> anyhow::Resul
 /// The newest video in the clips folder (screenshots and GIFs aside), for Play, Copy and Open
 /// last clip's folder.
 fn last_clip() -> Option<std::path::PathBuf> {
-    clips::list(&Config::load().folder, usize::MAX).into_iter().find(|c| !c.is_picture).map(|c| c.path)
+    last_clip_in(&Config::load().folder)
+}
+
+fn last_clip_in(folder: &str) -> Option<std::path::PathBuf> {
+    clips::list(folder, usize::MAX).into_iter().find(|c| !c.is_picture).map(|c| c.path)
 }
 
 /// What the tray icon shows: replay off (or no recorder), replay on, or a full recording running.
@@ -172,14 +177,14 @@ pub(crate) fn tray_rgba(look: TrayLook) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    /// On this PC, read only: the clip Play/Copy last clip would use, and whether a game is in
+    /// On RV_CLIPS_DIR, read only: the clip Play/Copy last clip would use, and whether a game is in
     /// front right now. Run by hand with `-- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn live_last_clip_and_game() {
-        let folder = crate::config::Config::load().folder;
+        let folder = crate::testing::real_clips().expect("RV_CLIPS_DIR");
         println!("clips folder: {folder}");
-        println!("last clip: {:?}", super::last_clip());
+        println!("last clip: {:?}", super::last_clip_in(&folder));
         println!("game in front: {}", crate::autopause::game_in_front(std::path::Path::new(&folder)));
     }
 }

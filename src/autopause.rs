@@ -11,15 +11,17 @@ use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, RECT};
 
+use crate::config::Config;
 use crate::obs::Cmd;
+use crate::remind;
 
 /// The setting, kept here for the thread.
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
-/// Replay is off because no game was open (not because the user turned it off). Set here when
-/// pausing or resuming, and by the recorder thread once a change is made (`replay_set`), so a
-/// change by hand clears it.
+/// Replay is off because no game was open (not because the user turned it off). Set by the
+/// recorder thread when it takes a change (`replay_set`), so a change by hand clears it, and
+/// cleared here when resuming.
 pub static PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// How long with no game before replay pauses: alt-tabbing out or a loading screen in a window
@@ -27,22 +29,26 @@ pub static PAUSED: AtomicBool = AtomicBool::new(false);
 const GRACE: Duration = Duration::from_secs(120);
 const TICK: Duration = Duration::from_secs(5);
 
-/// Looks every few seconds; `replay_on` says whether the buffer is running now.
-pub fn start(cmds: Sender<Cmd>, replay_on: &'static AtomicBool, folder: impl Fn() -> String + Send + 'static) {
+/// Looks every few seconds; `replay_on` says whether the buffer is running now, `saved` the settings.
+/// Also shows the popup that replay is off (`remind`).
+pub fn start(cmds: Sender<Cmd>, replay_on: &'static AtomicBool, saved: impl Fn() -> Config + Send + 'static) {
     std::thread::spawn(move || {
         let mut no_game_since: Option<Instant> = None;
+        let mut reminder = remind::Reminder::default();
         loop {
             std::thread::sleep(TICK);
-            remember_front();
+            let front = front_window();
+            if let Some((_, title)) = front.as_ref().filter(|(_, title)| crate::clips::folder_name_from_title(title) != "Desktop") {
+                *LAST_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = title.clone();
+            }
+            let cfg = saved();
+            if cfg.replay_off_popup {
+                remind_of_off(&mut reminder, &cfg, front);
+            }
             let enabled = ENABLED.load(Ordering::Relaxed);
-            let game = enabled && in_front(Path::new(&folder()), true);
+            let game = enabled && in_front(Path::new(&cfg.folder), true);
             let running = replay_on.load(Ordering::Relaxed);
-            if let Some(on) = decide(enabled, game, running, PAUSED.load(Ordering::Relaxed), &mut no_game_since, Instant::now()) {
-                PAUSED.store(!on, Ordering::Relaxed);
-                // The user may have turned it back on themselves meanwhile.
-                if on == running {
-                    continue;
-                }
+            if let Some(on) = next(enabled, game, running, &PAUSED, &mut no_game_since, Instant::now()) {
                 crate::log::write(if on { "A game is open: instant replay is back on." } else { "No game open for 2 minutes: instant replay paused." });
                 if cmds.send(Cmd::AutoReplay(on)).is_err() {
                     return;
@@ -57,34 +63,60 @@ pub fn start(cmds: Sender<Cmd>, replay_on: &'static AtomicBool, folder: impl Fn(
 /// taskbar in front, so the game is the one before it.
 static LAST_WINDOW: Mutex<String> = Mutex::new(String::new());
 
-fn remember_front() {
+/// One look for the popup that replay is off, with the window in `front`. That window has to look like
+/// a game itself: Windows also says "full screen" of a game on another monitor.
+fn remind_of_off(reminder: &mut remind::Reminder, cfg: &Config, front: Option<(HWND, String)>) {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetForegroundWindow, GetWindowLongW, IsWindow};
+    // With the app itself over it, the game isn't being played.
+    let folder = Path::new(&cfg.folder);
+    let looks_it = |window| known_game(folder) || (window_is_game(folder, false) && !is_maximized_app(unsafe { GetWindowLongW(window, GWL_STYLE) } as u32));
+    let game = front.filter(|(window, _)| unsafe { GetForegroundWindow() } == *window && looks_it(*window));
+    let game = game.map(|(window, title)| remind::Front { window: window.0 as isize, name: crate::clips::folder_name_from_title(&title) });
+    let open = |window: isize| unsafe { IsWindow(Some(HWND(window as *mut _))) }.as_bool();
+    if let Some(now) = reminder.look(game, remind::standing(cfg.setup_done), remind::wanted(), open, Instant::now()) {
+        let (kind, title, detail) = remind::popup(now, &cfg.hotkey_replay, crate::obs_install::find().is_none());
+        crate::log::write(&format!("A game is open and instant replay is off ({now:?}): told the user."));
+        crate::toast::show(kind, title, detail);
+    }
+}
+
+/// A maximized window with a title bar, by its `style`: it covers the monitor too where the taskbar
+/// hides itself or is on another one, and is more often a browser than a game.
+fn is_maximized_app(style: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_MAXIMIZE};
+    let all = WS_CAPTION.0 | WS_MAXIMIZE.0;
+    style & all == all
+}
+
+/// The window in front and its title, unless it's Windows' own (`SHELL`) or this app's.
+fn front_window() -> Option<(HWND, String)> {
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW, GetWindowThreadProcessId};
     let window = crate::overlay::window_in_front();
     if window.is_invalid() {
-        return;
+        return None;
     }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
     if pid == std::process::id() {
-        return;
+        return None;
     }
     let mut class = [0u16; 64];
     let n = unsafe { GetClassNameW(window, &mut class) };
     let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
     if SHELL.contains(&class.as_str()) {
-        return;
+        return None;
     }
     let mut title = [0u16; 256];
     let n = unsafe { GetWindowTextW(window, &mut title) };
-    let title = String::from_utf16_lossy(&title[..n.max(0) as usize]);
-    if !title.trim().is_empty() {
-        *LAST_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = title;
-    }
+    Some((window, String::from_utf16_lossy(&title[..n.max(0) as usize])))
 }
 
-/// Windows' own windows that come to the front on the way to the tray menu.
-const SHELL: [&str; 7] =
-    ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow"];
+/// Windows' own windows: the ones that come to the front on the way to the tray menu, and the ones
+/// that cover the screen like a game (alt-tab, task view, the screen saver).
+const SHELL: [&str; 11] = [
+    "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow",
+    "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging", "WindowsScreenSaverClass",
+];
 
 /// Makes the last window in front count as a game from now on: its game folder is made in the
 /// clips folder (where its clips go anyway), which `game_in_front` already counts. Returns its name.
@@ -159,6 +191,21 @@ fn decide(enabled: bool, game: bool, replay_on: bool, paused: bool, no_game_sinc
     (now.duration_since(since) >= GRACE).then_some(false)
 }
 
+/// `decide`, with what the thread keeps for the next look. Turning replay back on is always asked
+/// for, also when it still runs: the pause may be on its way, or have failed, and would leave
+/// replay off all game. A pause is marked in `paused` only by the recorder thread, once it takes
+/// it (`replay_set`): one behind the user's own "off" does nothing there. Asked again after
+/// another GRACE if it never did.
+fn next(enabled: bool, game: bool, replay_on: bool, paused: &AtomicBool, no_game_since: &mut Option<Instant>, now: Instant) -> Option<bool> {
+    let on = decide(enabled, game, replay_on, paused.load(Ordering::Relaxed), no_game_since, now)?;
+    if on {
+        paused.store(false, Ordering::Relaxed);
+    } else {
+        *no_game_since = None;
+    }
+    Some(on)
+}
+
 /// How long since the last key press or mouse move anywhere on the PC.
 pub fn idle() -> Duration {
     use windows::Win32::System::SystemInformation::GetTickCount;
@@ -183,14 +230,15 @@ pub fn game_in_front(folder: &Path) -> bool {
 /// only ever keeps recording on them); holding back a recorder restart or a popup for every
 /// maximized window would be too much.
 fn in_front(folder: &Path, work_area: bool) -> bool {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    let state = unsafe { SHQueryUserNotificationState() };
+    state.is_ok_and(|s| [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE].contains(&s)) || window_is_game(folder, work_area)
+}
+
+/// `in_front` by the window alone: it covers its monitor (or `work_area`), or its name is a game's.
+fn window_is_game(folder: &Path, work_area: bool) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowRect};
-    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
-        && [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE].contains(&state)
-    {
-        return true;
-    }
     let window = crate::overlay::window_in_front();
     if window.is_invalid() {
         return false;
@@ -210,9 +258,12 @@ fn in_front(folder: &Path, work_area: bool) -> bool {
             && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
             && covers(&rect, if work_area { &info.rcWork } else { &info.rcMonitor })
     };
-    if big {
-        return true;
-    }
+    big || known_game(folder)
+}
+
+/// The window in front has a game's name: one with a game folder already, or that a clip was saved
+/// from lately.
+fn known_game(folder: &Path) -> bool {
     let name = crate::clips::game_folder_name();
     name != "Desktop" && (folder.join(&name).is_dir() || saved_lately(&mut SAVED_FROM.lock().unwrap_or_else(|e| e.into_inner()), &name, Instant::now()))
 }
@@ -239,6 +290,22 @@ mod tests {
         assert_eq!(decide(true, false, true, false, &mut since, t0 + GRACE), None);
     }
 
+    /// A game that opens while the pause is still on its way, or after it failed, gets its replay:
+    /// it's asked for although replay still runs. A pause isn't marked before it's taken.
+    #[test]
+    fn a_game_during_a_slow_or_failed_pause_turns_replay_on() {
+        let t0 = Instant::now();
+        let (paused, mut since) = (AtomicBool::new(false), Some(t0));
+        assert_eq!(next(true, false, true, &paused, &mut since, t0 + GRACE), Some(false));
+        assert!(!paused.load(Ordering::Relaxed), "the recorder thread marks it");
+        assert_eq!(next(true, false, true, &paused, &mut since, t0 + GRACE + TICK), None, "asked once");
+        // Taken, but replay still runs.
+        paused.store(true, Ordering::Relaxed);
+        assert_eq!(next(true, true, true, &paused, &mut since, t0 + GRACE + TICK * 2), Some(true));
+        assert!(!paused.load(Ordering::Relaxed));
+        assert_eq!(next(true, true, true, &paused, &mut since, t0 + GRACE + TICK * 3), None, "asked once");
+    }
+
     /// A window counts as a game when it covers its monitor, or all of it but the taskbar (a
     /// maximized window's edges stick out a little); a smaller window doesn't.
     #[test]
@@ -254,6 +321,17 @@ mod tests {
         let work = r(-1920 + 48, 0, 0, 1080);
         assert!(covers(&r(-1920, 0, 0, 1080), &work));
         assert!(!covers(&r(0, 0, 1920, 1080), &work), "on the other monitor");
+    }
+
+    /// For the popup, a maximized window with a title bar isn't a game by its size alone; one that's
+    /// full screen without a title bar, or maximized without one, is.
+    #[test]
+    fn a_maximized_app_is_no_game() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE};
+        assert!(is_maximized_app((WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_VISIBLE).0));
+        assert!(!is_maximized_app((WS_POPUP | WS_VISIBLE).0), "borderless");
+        assert!(!is_maximized_app((WS_POPUP | WS_MAXIMIZE | WS_VISIBLE).0), "borderless, maximized");
+        assert!(!is_maximized_app((WS_CAPTION | WS_VISIBLE).0));
     }
 
     /// A window saved from counts as a game while it keeps coming to the front, and stops an hour

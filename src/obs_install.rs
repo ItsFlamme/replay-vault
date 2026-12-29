@@ -723,6 +723,7 @@ pub fn remove_firewall_rule() -> anyhow::Result<()> {
 /// `file` is a full path, and it runs from its own folder, so nothing planted in the current
 /// folder can be picked up with admin rights.
 fn run_elevated(file: &Path, args: &str) -> anyhow::Result<u32> {
+    anyhow::ensure!(!cfg!(test), "tests never run anything with admin rights");
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -1054,14 +1055,18 @@ mod tests {
     /// made private on its own, and its OBS copy is kept.
     #[test]
     fn private_inherited_folder_keeps_obs() {
-        let root = std::env::temp_dir().join(format!("replay-vault-acl-{}", crate::config::random_hex()));
-        fs::create_dir_all(root.join("obs-studio")).unwrap();
-        fs::write(root.join(r"obs-studio\obs64.exe"), b"x").unwrap();
+        // In a private folder of its own: the temp folder may let others write, and that's inherited.
+        let parent = std::env::temp_dir().join(format!("replay-vault-acl-{}", crate::config::random_hex()));
+        let root = parent.join("app");
+        fs::create_dir_all(&parent).unwrap();
         let trusted = trusted_sids().unwrap();
-        if read_acl(&root).unwrap().is_none() {
-            let _ = fs::remove_dir_all(&root);
+        if read_acl(&parent).unwrap().is_none() {
+            let _ = fs::remove_dir_all(&parent);
             return;
         }
+        set_dacl(&parent, &format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", trusted[0]), true).unwrap();
+        fs::create_dir_all(root.join("obs-studio")).unwrap();
+        fs::write(root.join(r"obs-studio\obs64.exe"), b"x").unwrap();
         // Inherited, and only this account, SYSTEM and Administrators.
         let private = format!("D:(A;OICI;FA;;;{})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", trusted[0]);
         set_dacl(&root, &private, true).unwrap();
@@ -1072,7 +1077,7 @@ mod tests {
         set_dacl(&root.join("obs-studio"), &format!("D:P(A;OICI;0x1301bf;;;AU)(A;OICI;FA;;;{})", trusted[0]), true).unwrap();
         let inner = secure_dir(&root).unwrap();
         let removed = !root.join("obs-studio").exists();
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&parent);
         assert!(fixed.is_some_and(|f| !f.contains("downloaded again")));
         assert!(kept, "a copy nobody else could change is kept");
         assert!(inner.is_some_and(|f| f.contains("downloaded again")) && removed, "an open folder inside counts too");

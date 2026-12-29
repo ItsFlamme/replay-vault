@@ -64,6 +64,8 @@ pub struct Config {
     pub name_style: u8,
     /// Shows a small "Clip saved" popup in the corner.
     pub save_popup: bool,
+    /// Says so with a popup, once per game, when a game is in front and instant replay is off.
+    pub replay_off_popup: bool,
     /// 0 Highest, 1 High, 2 Medium, 3 Low.
     pub quality: u8,
     /// "h264", "hevc" or "av1".
@@ -126,6 +128,26 @@ pub struct DeviceSel {
     /// Files from before 6 tracks have 3 here; the rest load off.
     #[serde(deserialize_with = "padded")]
     pub tracks: [bool; 6],
+    /// Its USB maker and model ("VID_1220&PID_8FE4"), as last seen; empty when it has none or isn't
+    /// known. This and the ones below are left out of the file while they say nothing, so an older
+    /// version reads it all the same; one that drops them only makes `replug` ask instead of act.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hw: String,
+    /// Being on no track isn't the user's choice: the app listed it and they never had it on, or they
+    /// turned the device on under another ID since. Not there on files from before this, where
+    /// nobody can tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untouched: bool,
+    /// Was connected together with another just like it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub twin: bool,
+    /// Which of a device's IDs was connected last: the highest.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seen: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// A list from the settings file as an array of N: shorter lists (older files) are filled up with
@@ -157,7 +179,7 @@ impl Default for Config {
         // both on track 1.
         let mut devices = BTreeMap::new();
         for (key, name) in [("out:default", "Default playback device"), ("in:default", "Default microphone")] {
-            devices.insert(key.to_string(), DeviceSel { name: name.into(), tracks: [true, false, false, false, false, false] });
+            devices.insert(key.to_string(), DeviceSel { name: name.into(), tracks: [true, false, false, false, false, false], ..Default::default() });
         }
         Self {
             folder: local_data().map_or_else(|| dirs::video_dir().unwrap_or_default().join("Replay Vault Clips"), |d| d.join("clips")).display().to_string(),
@@ -190,6 +212,7 @@ impl Default for Config {
             gpu_high: true,
             name_style: 0,
             save_popup: true,
+            replay_off_popup: true,
             quality: 1,
             codec: "h264".into(),
             encoder_effort: 0,
@@ -221,12 +244,18 @@ impl Default for Config {
 
 /// A copy's own data folder: `replay-vault-data` next to the exe, if there is one (a folder you
 /// make yourself, for a self-contained copy). Settings, logs, the private OBS and new clips then stay in
-/// it, so deleting the copy's folder takes everything it made. Installs never have one.
+/// it, so deleting the copy's folder takes everything it made. Installs never have one. Each run of
+/// the tests has one of its own in the temp folder, so no test reads or writes this PC's real ones.
 pub fn local_data() -> Option<PathBuf> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
+        if cfg!(test) {
+            let dir = std::env::temp_dir().join(format!("replay-vault-test-{}", random_hex()));
+            fs::create_dir_all(dir.join("settings")).expect("a settings folder for the tests");
+            return Some(dir);
+        }
         let dir = std::env::current_exe().ok()?.parent()?.join("replay-vault-data");
-        (!cfg!(test) && dir.is_dir()).then_some(dir)
+        dir.is_dir().then_some(dir)
     })
     .clone()
 }
@@ -309,7 +338,7 @@ fn read_file(file: &std::path::Path) -> Result<Option<(Config, String)>, String>
 /// to `BAD_COPIES`) that isn't there yet, next to it, so it can be looked at or put back by hand.
 /// With all taken, the oldest copy (by its file time) makes way, so the newest damage is always
 /// kept. Returns where, or None if it couldn't be.
-fn keep_bad(file: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn keep_bad(file: &std::path::Path) -> Option<PathBuf> {
     let mut from = fs::File::open(file).ok()?;
     let slots: Vec<PathBuf> = (1..=BAD_COPIES).map(|n| bad_copy(file, n)).collect();
     let to = match slots.iter().find(|p| !p.exists()) {
@@ -324,9 +353,12 @@ fn keep_bad(file: &std::path::Path) -> Option<PathBuf> {
     std::io::copy(&mut from, &mut out).ok().map(|_| to)
 }
 
-/// The `n`th copy of a damaged settings file next to `file`: config.bad.json, then config.bad.2.json and on.
+/// The `n`th copy of a damaged settings file next to `file` (or its backup): config.bad.json, then
+/// config.bad.2.json and on. The stars and other stores' go by their own name (favorites.bad.json).
 fn bad_copy(file: &std::path::Path, n: usize) -> PathBuf {
-    file.with_file_name(if n == 1 { "config.bad.json".into() } else { format!("config.bad.{n}.json") })
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.split('.').next().unwrap_or_default();
+    file.with_file_name(if n == 1 { format!("{name}.bad.json") } else { format!("{name}.bad.{n}.json") })
 }
 
 /// The settings in `file` (with their text) and where they came from. A damaged file is never
@@ -474,8 +506,8 @@ impl Config {
     /// A clips or archive folder this copy may not use (see `sanitize`) is never written: the save
     /// fails, saying why.
     pub fn save(&self) -> anyhow::Result<()> {
-        if let Some(f) = self.refused_folder(|d| crate::instance::current().clips_dir_allowed(d)) {
-            anyhow::bail!("{f} can't be used. {}", crate::instance::CLIPS_DIR_FIXED);
+        if let Some(why) = self.refusal(|d| crate::instance::current().clips_dir_allowed(d)) {
+            anyhow::bail!(why);
         }
         fs::create_dir_all(dir())?;
         crate::clips::write_json(&path(), self)?;
@@ -485,6 +517,11 @@ impl Config {
     /// The clips or archive folder `allowed` refuses, as written (trimmed), if one is.
     pub(crate) fn refused_folder(&self, allowed: impl Fn(&str) -> bool) -> Option<&str> {
         [&self.folder, &self.archive_folder].into_iter().find(|f| !allowed(f)).map(|f| f.trim())
+    }
+
+    /// The same with the reason, for a Save that fails and for settings about to be imported.
+    pub(crate) fn refusal(&self, allowed: impl Fn(&str) -> bool) -> Option<String> {
+        self.refused_folder(allowed).map(|f| format!("{f} can't be used. {}", crate::instance::CLIPS_DIR_FIXED))
     }
 }
 
@@ -570,6 +607,7 @@ pub const FIELDS: &[(&str, Option<Page>, bool, Kind)] = {
         ("gpu_high", Some(General), true, Setting),
         ("name_style", Some(General), true, Setting),
         ("save_popup", Some(General), false, Setting),
+        ("replay_off_popup", Some(General), false, Setting),
         ("quality", Some(Video), true, Setting),
         ("codec", Some(Video), true, Setting),
         ("encoder_effort", Some(Video), true, Setting),
@@ -832,6 +870,11 @@ mod tests {
         assert_eq!((c.folder.as_str(), c.archive_folder.as_str()), (r"D:\Videos\Replay Vault Clips", r"\\nas\old"));
         assert_eq!(c.refused_folder(|d| crate::instance::current().clips_dir_allowed(d)), None, "and Save takes them");
         assert_eq!(c.refused_folder(|d| !d.starts_with(r"\\")), Some(r"\\nas\old"));
+        // A settings file with them says so before it's imported, as what's imported has others.
+        let file = Export::new(&c, &Default::default(), &Default::default());
+        let why = file.config.refusal(|d| !d.starts_with(r"\\")).unwrap();
+        assert!(why.starts_with(r"\\nas\old can't be used.") && why.ends_with(crate::instance::CLIPS_DIR_FIXED), "{why}");
+        assert_eq!(file.config.refusal(|_| true), None);
     }
 
     /// A file with every value out of range (hand-edited, or a hostile settings file) loads and
@@ -950,10 +993,22 @@ mod tests {
         sorted.sort();
         assert_eq!(names, sorted);
         let mut cfg = Config { buffer_secs: 45, hotkey: "Ctrl+F2".into(), track_names: ["a", "b", "", "", "", "f"].map(String::from), clip_sort: 2, ..Config::default() };
-        cfg.devices.insert("in:mic".into(), DeviceSel { name: "Mic".into(), tracks: [true, false, true, false, false, true] });
+        cfg.devices.insert("in:mic".into(), DeviceSel { name: "Mic".into(), tracks: [true, false, true, false, false, true], ..Default::default() });
         cfg.apps.push(AppSel { title: "Game".into(), class: "G".into(), exe: "game.exe".into() });
         (cfg.recorder_password, cfg.more_open) = ("pw".into(), vec!["Video".into()]);
         assert!(copy_fields(&Config::default(), &cfg, |_, _, _| true) == cfg);
+    }
+
+    /// What's noted on a device is only in the file when there's something to say, so an older version
+    /// finds what it knows, and a file from one loads.
+    #[test]
+    fn device_notes_are_optional() {
+        let plain = r#"{"name":"Mic","tracks":[true,false,false,false,false,false]}"#;
+        let old: DeviceSel = serde_json::from_str(plain).unwrap();
+        assert!(old.hw.is_empty() && !old.untouched && !old.twin && old.seen == 0);
+        assert_eq!(serde_json::to_string(&old).unwrap(), plain);
+        let noted = DeviceSel { hw: "VID_1220&PID_8FE4".into(), untouched: true, twin: true, seen: 2, ..old };
+        assert!(serde_json::from_str::<DeviceSel>(&serde_json::to_string(&noted).unwrap()).unwrap() == noted);
     }
 
     /// A settings file as this version writes it imports with this PC's own view choices (the
@@ -1057,5 +1112,52 @@ mod tests {
         let file = Export { notes: notes.clone(), ..Export::new(&Config::default(), &Default::default(), &Default::default()) };
         let back: Export = serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
         assert_eq!(back.notes, notes);
+    }
+
+    /// Tests never read or write this PC's settings, clips or private OBS: every path they'd get is
+    /// in the temp folder, and nothing asks Windows for a real folder but the places listed here.
+    #[test]
+    fn tests_stay_out_of_the_real_folders() {
+        let temp = std::env::temp_dir();
+        for p in [dir(), path(), crate::log::path(), crate::covers::dir(), crate::obs_install::base(), Config::default().folder.into(), crate::testing::own_file("filed.json")] {
+            assert!(p.starts_with(&temp), "{} is this PC's own", p.display());
+        }
+        fn asks(at: &std::path::Path, src: &std::path::Path, out: &mut Vec<String>) {
+            for e in fs::read_dir(at).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    asks(&p, src, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = fs::read_to_string(&p).unwrap();
+                    let code = &text[..text.find("mod tests {").unwrap_or(text.len())];
+                    let name = p.strip_prefix(src).unwrap().display().to_string();
+                    out.extend(code.split("dirs::").skip(1).filter_map(|c| c.split_once("()")).map(|(what, _)| format!("{name} {what}")));
+                    out.extend(["\"APPDATA", "\"LOCALAPPDATA", "\"USERPROFILE"].iter().filter(|v| code.contains(**v)).map(|v| format!("{name} {v}")));
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        asks(&src, &src, &mut found);
+        found.sort();
+        // A new one belongs behind `dir` or `local_data`, which send tests to the temp folder.
+        assert_eq!(found, [
+            // Behind `local_data`.
+            "config.rs config_dir", "config.rs video_dir",
+            // Remove's note, on the desktop.
+            "main.rs desktop_dir",
+            // The user's own OBS, only read.
+            "obs_import.rs config_dir",
+            // Behind `local_data`.
+            "obs_install.rs data_local_dir",
+            // The support zip, on the desktop.
+            r"pages\help.rs desktop_dir",
+            // Only to leave the user's name out of what's shown.
+            r"pages\help.rs home_dir",
+            // The user's own OBS, only read.
+            "recorder.rs config_dir",
+            // As in help.rs.
+            "support.rs home_dir",
+        ]);
     }
 }

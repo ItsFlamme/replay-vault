@@ -14,7 +14,7 @@ fn clips_next_to(obs_dir: &str) -> String {
 impl App {
     /// Setup's first card: the save key and where clips go.
     pub(crate) fn setup_clips_card(&mut self, ui: &mut egui::Ui) {
-        card(ui, "Your clips", |ui| {
+        group(ui, "Your clips", |ui| {
             row(ui, "Save clip", |ui| self.hotkey_button(ui, Target::Save, "Click, then press the keys you want. Works even in a game.", 0.0));
             row(ui, "Clips folder", |ui| {
                 if self.obs_exe.is_none() {
@@ -22,7 +22,7 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(&self.cfg.folder).color(pal().muted)).truncate())
                         .on_hover_text("Set with OBS's folder above. You can move it later under General.");
                 } else {
-                    folder_field(ui, &mut self.cfg.folder, "");
+                    folder_field(ui, &mut self.cfg.folder, "Clips folder", "");
                 }
             });
             self.clips_folder_note(ui);
@@ -37,7 +37,7 @@ impl App {
         ui.horizontal(|ui| {
             brand(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(osd(format!("SETUP  {}/{}", step + 1, STEPS.len()), 20.0).color(pal().phosphor));
+                ui.label(osd(format!("SETUP  {}/{}", step + 1, STEPS.len()), 20.0).color(if grouped() { pal().muted } else { pal().phosphor }));
             });
         });
         ui.add_space(6.0);
@@ -56,11 +56,11 @@ impl App {
     pub(crate) fn wizard_body(&mut self, ui: &mut egui::Ui, step: usize) {
         match step {
             0 => {
-                card(ui, "Welcome", |ui| {
+                group(ui, "Welcome", |ui| block(ui, |ui| {
                     ui.label(RichText::new("Save the last few minutes of your game with one key.").size(16.0).strong());
                     ui.add_space(4.0);
                     ui.label(RichText::new("Replay Vault keeps your last minutes in memory, like ShadowPlay, and writes a clip only when you press the save key. It records with OBS Studio, hidden in the background.").color(pal().muted));
-                });
+                }));
                 self.obs_step(ui);
                 self.setup_clips_card(ui);
             }
@@ -71,13 +71,17 @@ impl App {
                 }
                 None => _ = ui.label(RichText::new("No monitor found.").color(pal().muted)),
             },
-            _ => card(ui, "You're ready", |ui| {
-                ui.label(RichText::new(format!("Press {} in a game to save the last {}.", self.cfg.hotkey, mmss(self.cfg.buffer_secs))).size(16.0).strong());
-                ui.add_space(4.0);
-                // The window key line only when there is one.
-                let key = if self.cfg.overlay_hotkey.is_empty() { String::new() } else { format!("{} opens or hides this window. ", self.cfg.overlay_hotkey) };
-                ui.label(RichText::new(format!("{key}Clips go to {}. You can change all of it later.", self.cfg.folder)).color(pal().muted));
-                ui.add_space(10.0);
+            _ => group(ui, said_above("You're ready"), |ui| {
+                block(ui, |ui| {
+                    ui.label(RichText::new(format!("Press {} in a game to save the last {}.", self.cfg.hotkey, mmss(self.cfg.buffer_secs))).size(16.0).strong());
+                    ui.add_space(4.0);
+                    // The window key line only when there is one.
+                    let key = if self.cfg.overlay_hotkey.is_empty() { String::new() } else { format!("{} opens or hides this window. ", self.cfg.overlay_hotkey) };
+                    ui.label(RichText::new(format!("{key}Clips go to {}. You can change all of it later.", self.cfg.folder)).color(pal().muted));
+                });
+                if !grouped() {
+                    ui.add_space(10.0);
+                }
                 self.startup_checkbox(ui);
             }),
         }
@@ -89,7 +93,7 @@ impl App {
         if !self.obs_settings_found {
             return;
         }
-        card(ui, "Your OBS", |ui| {
+        group(ui, "Your OBS", |ui| block(ui, |ui| {
             match &self.imported {
                 Some(s) => status(ui, true, RichText::new(s).small(), accent_light(), 12.0),
                 None if ask => _ = ui.label("We found your own OBS settings. Use its video and sound setup here (resolution, frame rate, encoder, quality, sound devices and tracks)? Otherwise the recommended settings for this PC are used. Your OBS is only read, never changed."),
@@ -98,11 +102,15 @@ impl App {
             ui.add_space(4.0);
             let label = if ask { "Use my OBS settings" } else { "Import my OBS video and sound settings" };
             if button(ui, label).on_hover_text("Copies the resolution, frame rate, encoder and quality from your own OBS, and its sound devices and tracks. Your OBS is only read, never changed.").clicked() {
+                let was = self.cfg.clone();
                 let s = obs_import::apply(&mut self.cfg, mon, &self.devices).unwrap_or_else(|| "Nothing usable was found in your OBS settings.".into());
+                for key in replug::mics_turned_on(&was, &self.cfg) {
+                    self.replug.by_hand(&self.saved, &key);
+                }
                 log::write(&s);
                 self.imported = Some(s);
             }
-        });
+        }));
     }
 
     /// Checks for a usable OBS and offers to download a private copy (and the VC++ runtime).
@@ -118,7 +126,7 @@ impl App {
                     self.firewall_ok = None; // re-check after any job
                 }
                 None => {
-                    card(ui, "Working", |ui| {
+                    group(ui, "Working", |ui| block(ui, |ui| {
                         let frac = if p.total > 0 { p.done as f32 / p.total as f32 } else { 0.0 };
                         let detail = if p.stage.starts_with("Downloading OBS") {
                             format!("{} / {} MB", p.done / 1_048_576, p.total / 1_048_576)
@@ -128,8 +136,10 @@ impl App {
                             String::new()
                         };
                         ui.label(&p.stage);
+                        // The bar's own colors, not a text box's (see `field_look`).
+                        ui.visuals_mut().selection = ui.ctx().global_style().visuals.selection;
                         ui.add(egui::ProgressBar::new(frac).text(detail).animate(p.total == 0));
-                    });
+                    }));
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     return;
                 }
@@ -140,49 +150,53 @@ impl App {
         // Some(new folder) when the user picks where the private copy goes; Some("") = default.
         let mut new_dir: Option<String> = None;
         let custom_dir = !self.cfg.obs_dir.is_empty();
-        card(ui, "OBS Studio", |ui| match &exe {
-            Some(exe) => {
+        group(ui, "OBS Studio", |ui| match &exe {
+            Some(exe) => block(ui, |ui| {
                 status(ui, true, RichText::new("OBS is ready").strong(), accent_light(), 14.0);
                 let dir = exe.ancestors().nth(3).unwrap_or(exe);
                 ui.add(egui::Label::new(RichText::new(dir.display().to_string()).small().color(pal().muted)).truncate());
                 let v = obs_install::private_version().unwrap_or_default();
                 ui.label(format!("A private copy (OBS {v}) used only by this app. It's kept up to date automatically. Any OBS you already have isn't touched."));
-            }
+            }),
             None => {
-                ui.label("OBS Studio (free and open source) does the recording. Install downloads the official release (about 225 MB) from GitHub into a private folder used only by this app, checks it against its published checksum, and keeps it up to date. Any OBS you already have isn't touched.");
-                ui.add_space(6.0);
-                // Where it goes: any drive, so it needn't take space on the system drive.
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Install to").color(pal().muted));
-                    if cap(ui, crate::instance::current().obs_dir_allowed(), egui::Button::new("Browse"))
-                        .on_hover_text("Pick a drive or folder: the recorder goes in Replay Vault OBS and your clips in Replay Vault Clips, side by side")
-                        .on_disabled_hover_text(crate::instance::OBS_DIR_FIXED)
-                        .clicked()
-                        && let Some(dir) = overlay::file_dialog().set_title("Where should OBS and your clips go?").pick_folder() {
-                        new_dir = Some(dir.join("Replay Vault OBS").display().to_string());
-                    }
-                    if custom_dir && button(ui, "Default").on_hover_text("Back to the app's own folder on the system drive, and clips in Videos").clicked() {
-                        new_dir = Some(String::new());
+                block(ui, |ui| {
+                    ui.label("OBS Studio (free and open source) does the recording. Install downloads the official release (about 225 MB) from GitHub into a private folder used only by this app, checks it against its published checksum, and keeps it up to date. Any OBS you already have isn't touched.");
+                    ui.add_space(6.0);
+                    // Where it goes: any drive, so it needn't take space on the system drive.
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Install to").color(pal().muted));
+                        if cap(ui, crate::instance::current().obs_dir_allowed(), egui::Button::new("Browse"))
+                            .on_hover_text("Pick a drive or folder: the recorder goes in Replay Vault OBS and your clips in Replay Vault Clips, side by side")
+                            .on_disabled_hover_text(crate::instance::OBS_DIR_FIXED)
+                            .clicked()
+                            && let Some(dir) = overlay::file_dialog().set_title("Where should OBS and your clips go?").pick_folder() {
+                            new_dir = Some(dir.join("Replay Vault OBS").display().to_string());
+                        }
+                        if custom_dir && button(ui, "Default").on_hover_text("Back to the app's own folder on the system drive, and clips in Videos").clicked() {
+                            new_dir = Some(String::new());
+                        }
+                    });
+                    ui.add(egui::Label::new(RichText::new(obs_install::private_dir().display().to_string()).small()).truncate());
+                    ui.label(RichText::new("Needs about 800 MB there: the 225 MB download plus about 550 MB unpacked.").small().color(pal().muted));
+                    if !obs_install::has_vc_runtime() {
+                        ui.add_space(4.0);
+                        ui.label("It also installs Microsoft's Visual C++ runtime, which OBS needs and this PC doesn't have yet. Windows asks for permission.");
                     }
                 });
-                ui.add(egui::Label::new(RichText::new(obs_install::private_dir().display().to_string()).small()).truncate());
-                ui.label(RichText::new("Needs about 800 MB there: the 225 MB download plus about 550 MB unpacked.").small().color(pal().muted));
-                if !obs_install::has_vc_runtime() {
+                if !grouped() {
                     ui.add_space(4.0);
-                    ui.label("It also installs Microsoft's Visual C++ runtime, which OBS needs and this PC doesn't have yet. Windows asks for permission.");
                 }
-                ui.add_space(4.0);
-                ui.checkbox(&mut self.setup_firewall, "Block other devices from reaching the recorder")
+                setting(ui, &mut self.setup_firewall, "Block other devices from reaching the recorder")
                     .on_hover_text("Adds a firewall rule that blocks incoming connections to the private OBS from other devices, so Windows never asks whether it can use your network. Windows asks for permission once.");
-                ui.checkbox(&mut self.cfg.gpu_high, "Run the recorder on the high-performance GPU")
+                setting(ui, &mut self.cfg.gpu_high, "Run the recorder on the high-performance GPU")
                     .on_hover_text("Sets Windows' graphics preference (Settings > Display > Graphics) for the private OBS to High performance, so on a PC with two graphics chips it records on the one your games use. Only for that copy; you can change it later under General, and Remove from this PC puts it back.");
             }
         });
 
         if exe.is_some() && !obs_install::has_vc_runtime() {
-            card(ui, "Visual C++ runtime", |ui| {
+            group(ui, "Visual C++ runtime", |ui| block(ui, |ui| {
                 ui.label("OBS also needs Microsoft's Visual C++ runtime, which this PC doesn't have yet. Install adds it; Windows asks for permission.");
-            });
+            }));
         }
         if let Some(dir) = new_dir {
             // Clips go where the recorder went, unless the clips folder was set by hand.
@@ -198,14 +212,14 @@ impl App {
         if let Some(exe) = &exe {
             let fw_ok = *self.firewall_ok.get_or_insert_with(obs_install::firewall_rule_exists);
             if !fw_ok {
-                card(ui, "Firewall (optional)", |ui| {
+                group(ui, "Firewall (optional)", |ui| block(ui, |ui| {
                     ui.label("The hidden recorder only talks to this app, on this PC. Without a firewall rule, Windows may pop up asking whether OBS can use your network. This adds a rule that blocks other devices from connecting to it, so that question never comes up. Windows will ask for permission once.");
                     ui.add_space(4.0);
                     get_fw = cap(ui, true, egui::Button::new(RichText::new("Add firewall rule").strong()).min_size(egui::vec2(0.0, 30.0))).on_hover_text("Blocks other devices from reaching the recorder. Windows asks first.").clicked();
-                });
+                }));
             } else {
-                card(ui, "Firewall", |ui| {
-                    status(ui, true, RichText::new("Other devices can't reach the recorder"), accent_light(), 14.0);
+                group(ui, "Firewall", |ui| {
+                    block(ui, |ui| status(ui, true, RichText::new("Other devices can't reach the recorder"), accent_light(), 14.0));
                 });
             }
             if get_fw {

@@ -39,21 +39,30 @@ Recording is done by a private, hidden copy of [OBS Studio](https://obsproject.c
 - Game and mic on separate tracks, noise suppression, or record only the apps you pick
 - Even sound on both sides (experimental, off to start with, on the Audio page): a clip that comes out louder on one side (your balance in Windows or another app) is evened after saving, still in stereo, with your mic kept in the middle
 - Optional pause when no game is open, back on by itself when one is. A game in a window counts too: one as big as the screen, one you saved a clip from in the last hour, or one you pick from the tray.
-- If instant replay stops by itself, you're told and it's turned back on. If it won't come back on, the recorder is restarted and it keeps trying. Every saved clip is checked, and you're told if it came out empty or without sound.
+- A popup when you're in a game and instant replay is off, once per game, with the key that turns it on. Not when you turned it off during that game, and General can turn it off.
+- Sound settings stay with your device. When a mixer, headset or mic drops out and comes back, also on another USB port, its channels go back on their tracks by themselves, without losing the replay so far. When it isn't clear that it's the same device, the Audio page offers its setup with one click instead, and a mic is never turned on by a guess.
+- After the PC slept, instant replay starts over by itself, so a clip never holds the time it slept.
+- If instant replay stops by itself, you're told and it's turned back on. If it won't come back on, the recorder is restarted and it keeps trying. Every saved clip is checked, and you're told if it came out empty or without sound. If one of 15 seconds or more is black from start to end, a popup says so and the Video page says the likely reason and what to try.
 - Saving clip... shows as soon as you press the save key, then Clip saved. If a clip isn't saved, you're told why, with Save again while the moment is still in the replay.
 - A full recording stays playable if the app or the PC stops in the middle of it (with the OBS the app installs, 30.2 or later). One still running when Windows shuts down or the app is uninstalled is finished and saved first, as far as Windows gives it time.
 
 **Clips and trim**
-- A clips page grouped by day, with your games in the sidebar and as chips, a folder per game, clips named after the game and the time, search, stars and tags
+- A clips page grouped by day (in Minimalist your newest clip leads it), with your games in the sidebar and as chips, a folder per game, clips named after the game and the time, search, stars, tags and notes
 - Hover over a clip to scrub through it, or play it in the built-in player
 - Trim with an audio waveform and a volume per track
 - Copies sized for Discord, 720p or vertical 9:16, GIFs and a montage maker
+- Cancel a trim, copy, GIF, montage or upload while it's running (an upload until all of it is sent). The clip and earlier copies stay as they are.
 
 **Sharing**
 - Drag a clip into Discord, a browser or a folder, or play, copy or open the folder of the last clip from the tray
 - Post to your Discord channel through your own webhook
 - Upload for a share link, and keep the link that deletes it later. Links follow their clips, and links of deleted clips are listed on General > Sharing.
 - Clean up old clips by size or age, to the Recycle Bin only, and move old ones to an archive drive. Both stay off in a shared folder like Videos, Desktop or the top of a drive unless you confirm it on General > Storage.
+
+**The app**
+- Two themes: Minimalist, to start with, in warm graphite or paper colors, and Retro, the 80s video tape look. Both come in light and dark.
+- In Minimalist, a bar at the top always shows the Instant replay switch, what's being kept and Save clip, and a button there switches between light and dark
+- The sidebar in Minimalist closes for more room, with the button at the top left or <kbd>Ctrl</kbd> + <kbd>B</kbd>
 
 ## Requirements
 
@@ -63,7 +72,7 @@ Recording is done by a private, hidden copy of [OBS Studio](https://obsproject.c
 ## Install
 
 1. Download the latest installer (`ReplayVault-<version>-setup.exe`) or the portable zip from [Releases](../../releases). The installer does not need administrator rights.
-2. Run it. A short setup downloads OBS Studio (about 225 MB), checks it against its published SHA-256 hash, and asks where it and your clips should go.
+2. Run it. A short setup downloads OBS Studio (about 225 MB, 800 MB with room to unpack), checks it against its published SHA-256 hash, and asks where it and your clips should go.
 3. Setup then picks a quality that suits your PC, or uses the video and sound settings from your own OBS if you have one. Keys, sound and everything else can be changed later.
 
 After that the app updates itself: when a new version is out it asks, and **Update now** downloads it, checks it and puts it in place. The download can be cancelled. Settings and clips stay. Only one copy of the app runs at a time. At start the app clears its own leftover downloads and temporary files, and never touches your clips.
@@ -83,7 +92,7 @@ Each release includes `SHA256SUMS.txt`. To verify a download, compare it with th
 | Screenshot | <kbd>Alt</kbd> + <kbd>F12</kbd> |
 | Turn instant replay on or off | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>F11</kbd> |
 
-All keys can be changed on the Keybinds page, and a changed key takes effect when you Save. Save is <kbd>Alt</kbd> + <kbd>F10</kbd> on purpose, the same key as NVIDIA's instant replay, so ShadowPlay players keep the habit; if NVIDIA's own instant replay is also on, it saves a clip too (the Keybinds page can turn NVIDIA's overlay off while the app runs). The other keys avoid NVIDIA's and AMD's default shortcuts, which those apps keep even with their overlays off. A key NVIDIA's overlay holds still works for Replay Vault too, and both apps react to it. If another app already uses a key you pick, the Keybinds page says which one.
+All keys can be changed on the Keybinds page, and a changed key takes effect when you Save. Save is <kbd>Alt</kbd> + <kbd>F10</kbd> on purpose, the same key as NVIDIA's instant replay, so ShadowPlay players keep the habit; if NVIDIA's own instant replay is also on, it saves a clip too (the Keybinds page can turn NVIDIA's overlay off while the app runs). The other keys avoid NVIDIA's and AMD's default shortcuts, which those apps keep even with their overlays off. A key NVIDIA's overlay holds still works for Replay Vault too, and both apps react to it. If another app already uses a key you pick, the Keybinds page says so, and names NVIDIA or AMD when it's one of theirs.
 
 ## Privacy
 

@@ -456,19 +456,47 @@ fn fit_to_canvas(name: &str, w: u32, h: u32) -> serde_json::Value {
 /// The sound devices to record, with the tracks (OBS mixers, bit 0 = track 1) each goes on: those
 /// on any of the first `n` tracks. A device that Windows uses as the default right now (`defaults`)
 /// and that is also ticked as the "default" one would be recorded twice, its sound doubled: it's
-/// left out and its tracks go to "default" too, which records the same device. "default" is the one
-/// kept as it follows the sound to whichever device is the default when the recorder next starts.
-fn device_sources<'a>(devices: &'a BTreeMap<String, DeviceSel>, n: usize, defaults: &devices::Defaults) -> Vec<(&'a str, &'a DeviceSel, u32)> {
+/// on no track (0) and its tracks go to "default" too, which records the same device. "default" is the
+/// one kept as it follows the sound to whichever device is the default. The other is still a source,
+/// so its tracks can be given back when it stops being the default (`sound_changes`).
+pub fn device_sources<'a>(devices: &'a BTreeMap<String, DeviceSel>, n: usize, defaults: &devices::Defaults) -> Vec<(&'a str, &'a DeviceSel, u32)> {
     let mixers = |d: &DeviceSel| -> u32 { (0..n).filter(|&i| d.tracks[i]).map(|i| 1 << i).sum() };
     let mut out: Vec<(&str, &DeviceSel, u32)> = devices.iter().map(|(k, d)| (k.as_str(), d, mixers(d))).filter(|s| s.2 != 0).collect();
     for (kind, id) in [("out", &defaults.out), ("in", &defaults.mic)] {
         let Some(id) = id else { continue };
         let (default_key, same_key) = (format!("{kind}:default"), format!("{kind}:{id}"));
         let (Some(at), Some(same)) = (out.iter().position(|s| s.0 == default_key), out.iter().position(|s| s.0 == same_key)) else { continue };
-        out[at].2 |= out[same].2;
-        out.remove(same);
+        out[at].2 |= std::mem::take(&mut out[same].2);
     }
     out
+}
+
+/// What to change on a sound source of the running recorder: the device it records, its tracks.
+#[derive(Debug, PartialEq)]
+pub struct SoundChange {
+    /// Which of the sources looked at.
+    pub at: usize,
+    pub device_id: Option<String>,
+    pub mixers: Option<u32>,
+}
+
+/// What brings the recorder's sound `sources` (device key and tracks) in line with `cfg` after
+/// devices came or went: those in `moves` (from, to) record the ID their device has now, and each
+/// is on the tracks it would be on if the recorder started now, with `defaults` as Windows'
+/// default devices. A device is recorded by one source: when two old setups turn out to be the same
+/// one, the second goes silent, and so does one that isn't recorded (anymore). Everything else about
+/// a source (noise filter, muted, mono) stays.
+pub fn sound_changes(cfg: &Config, defaults: &devices::Defaults, sources: &[(String, u32)], moves: &[(String, String)]) -> Vec<SoundChange> {
+    let wanted = device_sources(&cfg.devices, cfg.tracks(), defaults);
+    let key_now = |was: &String| moves.iter().fold(was.clone(), |key, (from, to)| if key == *from { to.clone() } else { key });
+    let change = |(at, (was, on)): (usize, &(String, u32))| {
+        let key = key_now(was);
+        let device_id = (key != *was).then(|| key.split_once(':').map_or(key.as_str(), |(_, id)| id).to_string());
+        let first = !sources[..at].iter().any(|(k, _)| key_now(k) == key);
+        let mixers = Some(wanted.iter().find(|w| first && w.0 == key).map_or(0, |w| w.2)).filter(|m| m != on);
+        (device_id.is_some() || mixers.is_some()).then_some(SoundChange { at, device_id, mixers })
+    };
+    sources.iter().enumerate().filter_map(change).collect()
 }
 
 /// Writes the recorder's settings, profile and scene collection under `root`. Returns the
@@ -627,15 +655,30 @@ fn write_files(cfg: &Config, root: &Path, mon: &Monitor, main_root: &Path, priva
     Ok((summary, secs))
 }
 
-/// The hidden OBS's newest log file (OBS writes one per run).
-pub fn obs_log() -> Option<PathBuf> {
-    let dir = portable_root(&obs_exe().ok()?).join("logs");
-    fs::read_dir(dir)
-        .ok()?
+/// The hidden OBS's log files (it writes one per run and keeps the last few), the one written to
+/// last at the end, with their sizes.
+fn obs_logs() -> Vec<(PathBuf, u64)> {
+    obs_exe().map(|exe| logs_in(&portable_root(&exe).join("logs"))).unwrap_or_default()
+}
+
+/// `obs_logs` in the folder `dir`. Each file is asked itself: what the folder's list says of one
+/// that's open for writing, as OBS keeps its log, is from when it was opened.
+fn logs_in(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let mut logs: Vec<_> = fs::read_dir(dir)
+        .into_iter()
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "txt"))
-        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .flatten()
         .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+        .filter_map(|p| fs::metadata(&p).ok().map(|m| (m.modified().ok(), p, m.len())))
+        .collect();
+    logs.sort();
+    logs.into_iter().map(|(_, path, len)| (path, len)).collect()
+}
+
+/// The hidden OBS's newest log file.
+pub fn obs_log() -> Option<PathBuf> {
+    obs_logs().pop().map(|(path, _)| path)
 }
 
 /// What an OBS log line must be about to be quoted with an error.
@@ -645,24 +688,22 @@ pub enum About {
     Save,
     /// Instant replay not starting: the replay buffer, or the encoder it needs.
     Output,
+    /// A full recording: its output's own lines, or the encoder it needs.
+    Recording,
     /// The recorder can't be reached: its WebSocket server didn't start or bind its port.
     Reach,
 }
 
-/// Where the hidden OBS's log ended at a moment (`log_mark`): what it writes after that came
-/// after the moment. By place in the log, not by its times, which are only a time of day.
+/// Where each of the hidden OBS's logs ended at a moment (`log_mark`): what's written after that,
+/// or in a log that wasn't there, came after the moment. Never by the logs' names or the times in
+/// them: the clock can go back.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct LogMark {
-    file: Option<PathBuf>,
-    len: u64,
-}
+pub struct LogMark(Vec<(PathBuf, u64)>);
 
-/// The end of the hidden OBS's log now. Looks at its logs folder: at a press, a start or a
+/// The end of the hidden OBS's logs now. Looks at its logs folder: at a press, a start or a
 /// connect, never every frame.
 pub fn log_mark() -> LogMark {
-    let file = obs_log();
-    let len = file.as_ref().and_then(|f| fs::metadata(f).ok()).map_or(0, |m| m.len());
-    LogMark { file, len }
+    LogMark(obs_logs())
 }
 
 /// The log's end when the recorder was last started (`restart`).
@@ -675,19 +716,63 @@ pub fn launch_log() -> LogMark {
 /// The last error-looking line the hidden OBS logged after `mark` that is about `about`, without
 /// its timestamp. Reads the log, so call it only when an error is being reported.
 pub fn obs_error_since(mark: &LogMark, about: About) -> Option<String> {
-    let file = obs_log()?;
-    let bytes = fs::read(&file).ok()?;
-    pick_obs_error(&String::from_utf8_lossy(written_since(mark, &file, &bytes)), about)
+    // The newest run that wrote anything since: after the clock went back, the log written to last
+    // by its time can be an older run's.
+    obs_logs().iter().rev().find_map(|(file, _)| {
+        let bytes = fs::read(file).ok()?;
+        let since = written_since(mark, file, &bytes);
+        (!since.is_empty()).then(|| pick_obs_error(&String::from_utf8_lossy(since), about))
+    })?
 }
 
-/// What of the log `file` (`bytes`) was written after `mark`: what was added to the log it was in,
-/// or all of a later one (OBS starts a log per run, named by its start, so later ones sort after),
-/// and nothing of an earlier one.
+/// What of the log `file` (`bytes`) was written after `mark`: what was added to one that was there
+/// then, or all of one that wasn't.
 fn written_since<'a>(mark: &LogMark, file: &Path, bytes: &'a [u8]) -> &'a [u8] {
-    match &mark.file {
-        Some(m) if m.as_path() == file => bytes.get(mark.len as usize..).unwrap_or_default(),
-        Some(m) if file.file_name() <= m.file_name() => &[],
-        _ => bytes,
+    match mark.0.iter().find(|(f, _)| f == file) {
+        Some((_, len)) => bytes.get(*len as usize..).unwrap_or_default(),
+        None => bytes,
+    }
+}
+
+/// The log's end when the app first started a recorder: what its recorders logged comes after.
+static FIRST_LOG: std::sync::Mutex<Option<LogMark>> = std::sync::Mutex::new(None);
+
+/// The replays this app's recorders say in their logs they finished writing, since the app started
+/// (`ReplaysWritten`). Reads the logs (OBS keeps the last few), so ask only when a file is in
+/// question.
+pub fn replays_written() -> ReplaysWritten {
+    let mut written = ReplaysWritten::default();
+    let Some(mark) = FIRST_LOG.lock().unwrap().clone() else { return written };
+    for (file, _) in obs_logs() {
+        if let Ok(bytes) = fs::read(&file) {
+            written.add(&String::from_utf8_lossy(written_since(&mark, &file, &bytes)));
+        }
+    }
+    written
+}
+
+/// Replay files the recorder logged as written: the one sure sign that a file in the clips folder
+/// is its own. Another OBS names its files the same way, and file times come from the drive's
+/// clock, which on a NAS can be off.
+#[derive(Default)]
+pub struct ReplaysWritten(Vec<String>);
+
+impl ReplaysWritten {
+    /// Adds what the log text `log` says was written: "[ffmpeg muxer: '...'] Wrote replay buffer to
+    /// 'D:/Clips/Replay 2026-11-06 18-42-33.mp4'", logged once the whole clip is handed to the
+    /// writer, before the file is let go.
+    pub fn add(&mut self, log: &str) {
+        let paths = log.lines().filter_map(log_text).filter_map(|l| l.split_once("Wrote replay buffer to '")?.1.trim_end().strip_suffix('\''));
+        self.0.extend(paths.map(|p| Self::spelled(Path::new(p))));
+    }
+
+    pub fn has(&self, path: &Path) -> bool {
+        self.0.contains(&Self::spelled(path))
+    }
+
+    /// OBS writes paths with forward slashes.
+    fn spelled(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "/").to_lowercase()
     }
 }
 
@@ -711,16 +796,29 @@ fn pick_obs_error(log: &str, about: About) -> Option<String> {
     let topic: &[&str] = match about {
         About::Save => &["replay buffer", "replay_buffer"],
         About::Output => &["replay buffer", "replay_buffer", "encoder"],
+        About::Recording => &["adv_file_output", "recording", "encoder"],
         About::Reach => &["websocketserver::start", "bind", "listen", " port", "address already in use"],
     };
     for line in log.lines().rev() {
         let Some(rest) = log_text(line) else { continue };
         let l = rest.to_lowercase();
+        // A replay saved meanwhile lands in the Recordings folder, so its lines name that too.
+        if about == About::Recording && about_a_replay(rest) {
+            continue;
+        }
         if ERROR.iter().any(|w| l.contains(w)) && !NEVER.iter().any(|w| l.contains(w)) && topic.iter().any(|w| l.contains(w)) {
             return Some(rest.trim().to_string());
         }
     }
     None
+}
+
+/// Whether an OBS log line is the replay buffer's: it says so (OBS calls it "Replay Buffer", or by
+/// its type) or names a replay's file.
+fn about_a_replay(line: &str) -> bool {
+    let l = line.to_lowercase();
+    let file = |rest: &str| rest.split('.').next().is_some_and(is_stamp);
+    l.contains("replay buffer") || l.contains("replay_buffer") || l.replace('\\', "/").split("/replay ").skip(1).any(file)
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -822,6 +920,7 @@ pub async fn finish_recording(c: &obws::Client) -> anyhow::Result<Option<String>
     if !c.recording().status().await?.active {
         return Ok(None);
     }
+    crate::obs::recording_ending();
     let path = c.recording().stop().await?;
     recording_stopped(&path);
     // OBS answers before it has closed the file; it's done once the recording shows as stopped.
@@ -1001,10 +1100,12 @@ pub fn restart(cfg: &Config) -> anyhow::Result<()> {
     *PASSWORD.lock().unwrap() = cfg.recorder_password.clone();
     *OUTPUT.lock().unwrap() = Some(PathBuf::from(&cfg.folder));
     let mark = log_mark();
+    FIRST_LOG.lock().unwrap().get_or_insert_with(|| mark.clone());
     *LAUNCH_LOG.lock().unwrap() = Some(mark);
     let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    // Its log unfiltered: OBS leaves out a line it repeats, and with it a save's "Wrote replay buffer".
     let child = Command::new(&exe)
-        .args(["--portable", "--multi", "--minimize-to-tray", "--startreplaybuffer", "--disable-updater"])
+        .args(["--portable", "--multi", "--minimize-to-tray", "--startreplaybuffer", "--disable-updater", "--unfiltered_log"])
         .current_dir(exe.parent().unwrap())
         // Always as a normal user, even if a compatibility setting asks for admin, so the app can stop it.
         .env("__COMPAT_LAYER", "RunAsInvoker")
@@ -1146,6 +1247,11 @@ mod tests {
                          12:06:04.000: [jim-nvenc] encoder error: out of memory\n";
         assert_eq!(pick_obs_error(unrelated, About::Save), None);
         assert_eq!(pick_obs_error(unrelated, About::Output).as_deref(), Some("[jim-nvenc] encoder error: out of memory"), "instant replay needs the encoder");
+        // A full recording's reason: its own output's, never a replay's saved into its folder.
+        let recording = "12:06:00.000: [ffmpeg muxer: 'adv_file_output'] Error writing to 'D:/Clips/Recordings/2026-11-15 12-00-00.mp4'\n\
+                         12:06:01.000: [ffmpeg muxer: 'Replay Buffer'] Could not write packet for file 'D:/Clips/Recordings/Replay 2026-11-15 12-00-00.mp4'\n\
+                         12:06:02.000: [ffmpeg muxer: 'Tampon'] Could not write headers for file 'D:/Clips/Recordings/Replay 11-15-2026 12-00-00 PM.mp4'\n";
+        assert_eq!(pick_obs_error(recording, About::Recording).as_deref(), Some("[ffmpeg muxer: 'adv_file_output'] Error writing to 'D:/Clips/Recordings/2026-11-15 12-00-00.mp4'"));
         let port = "12:00:01.000: [obs-websocket] [WebSocketServer::Start] Error: Failed to bind to port 4466: address already in use\n\
                     12:00:09.000: update_hook_file: failed to update C:\\ProgramData\\obs-studio-hook\\graphics-hook64.dll (32)\n";
         assert_eq!(pick_obs_error(port, About::Reach).as_deref(), Some("[obs-websocket] [WebSocketServer::Start] Error: Failed to bind to port 4466: address already in use"));
@@ -1153,6 +1259,42 @@ mod tests {
         assert_eq!(log_text("12:05:20.100: x"), Some("x"));
         assert_eq!(log_text("Error: no time"), None);
         assert_eq!(log_text("25:00:00.000: x"), None);
+    }
+
+    /// Only a file the recorder logged as written is its own, however its path is spelled: not one
+    /// it failed to write, a full recording, or a line that only looks like it.
+    #[test]
+    fn replays_the_recorder_wrote() {
+        let mut w = ReplaysWritten::default();
+        w.add("18:42:36.001: [ffmpeg muxer: 'adv_replay_buffer'] Wrote replay buffer to 'D:/Sam's clips/Replay 2026-11-06 18-42-33.mp4'\r\n\
+               18:43:00.000: [ffmpeg muxer: 'adv_replay_buffer'] Error writing to 'D:/Sam's clips/Replay 2026-11-06 18-42-59.mp4'\r\n\
+               18:44:00.000: [ffmpeg muxer: 'adv_file_output'] Writing file 'D:/Sam's clips/Recordings/2026-11-06 18-43-50.mp4'...\r\n\
+               Wrote replay buffer to 'D:/Sam's clips/Replay 2026-11-06 18-45-00.mp4'\r\n");
+        w.add("18:50:00.000: [ffmpeg muxer: 'adv_replay_buffer'] Wrote replay buffer to '//nas/clips/Recordings/Replay 2026-11-06 18-49-58.mp4'\n");
+        assert!(w.has(Path::new(r"D:\Sam's Clips\Replay 2026-11-06 18-42-33.mp4")));
+        assert!(w.has(Path::new(r"\\nas\clips\Recordings\Replay 2026-11-06 18-49-58.mp4")));
+        for no in ["Replay 2026-11-06 18-42-59.mp4", r"Recordings\2026-11-06 18-43-50.mp4", "Replay 2026-11-06 18-45-00.mp4"] {
+            assert!(!w.has(&Path::new(r"D:\Sam's clips").join(no)), "{no}");
+        }
+        // The same name in another folder is another file.
+        assert!(!w.has(Path::new(r"E:\Clips\Replay 2026-11-06 18-42-33.mp4")));
+    }
+
+    /// The mark is where a log ends that's still open for writing, as OBS keeps its own.
+    #[test]
+    fn the_mark_is_right_while_obs_writes() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("replay-vault-open-log-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("2026-11-21 09-00-00.txt");
+        let mut log = fs::File::create(&file).unwrap();
+        let old = "12:00:00.000: [ffmpeg muxer: 'adv_replay_buffer'] Error writing, disk full\n";
+        log.write_all(old.as_bytes()).unwrap();
+        let mark = LogMark(logs_in(&dir));
+        assert_eq!(mark.0, [(file.clone(), old.len() as u64)]);
+        assert_eq!(written_since(&mark, &file, old.as_bytes()), b"", "nothing old is new");
+        drop(log);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What the log had at the mark is never quoted, whatever its times say: a log that sat
@@ -1164,14 +1306,17 @@ mod tests {
         let file = logs.join("2026-11-21 09-00-00.txt");
         // Yesterday 23:10 the replay buffer failed; the press is today at 12:05, after a quiet day.
         let old = "23:10:00.000: [ffmpeg muxer: 'adv_replay_buffer'] Error writing, disk full\n";
-        let mark = LogMark { file: Some(file.clone()), len: old.len() as u64 };
+        let earlier = logs.join("2026-11-20 08-00-00.txt");
+        let mark = LogMark(vec![(earlier.clone(), old.len() as u64), (file.clone(), old.len() as u64)]);
         let now = format!("{old}12:05:22.000: [ffmpeg muxer: 'adv_replay_buffer'] Error writing to 'D:/Clips/x.mp4'\n");
         let since = |text: &str, f: &Path| String::from_utf8_lossy(written_since(&mark, f, text.as_bytes())).into_owned();
         assert_eq!(pick_obs_error(&since(old, &file), About::Save), None, "nothing new since the press");
         assert_eq!(pick_obs_error(&since(&now, &file), About::Save).as_deref(), Some("[ffmpeg muxer: 'adv_replay_buffer'] Error writing to 'D:/Clips/x.mp4'"));
         // A later run's log, all of it; an earlier one's, none of it; no log at the mark: all.
         assert_eq!(since(old, &logs.join("2026-11-22 12-00-00.txt")), old);
-        assert_eq!(since(old, &logs.join("2026-11-20 08-00-00.txt")), "");
+        assert_eq!(since(old, &earlier), "");
+        // One started after the clock went back, so its name sorts first: all of it.
+        assert_eq!(since(old, &logs.join("2026-11-19 08-00-00.txt")), old);
         assert_eq!(String::from_utf8_lossy(written_since(&LogMark::default(), &file, old.as_bytes())), old);
         // A log that's shorter than at the mark (not OBS's way) gives nothing.
         assert_eq!(since("23:10", &file), "");
@@ -1201,7 +1346,7 @@ mod tests {
         fs::write(&ws, json.to_string()).unwrap();
         let bin = copy.join(r"bin\64bit");
         let mut obs = Command::new(bin.join("obs64.exe"))
-            .args(["--portable", "--multi", "--minimize-to-tray", "--startreplaybuffer", "--disable-updater"])
+            .args(["--portable", "--multi", "--minimize-to-tray", "--startreplaybuffer", "--disable-updater", "--unfiltered_log"])
             .current_dir(&bin)
             .spawn()
             .unwrap();
@@ -1380,8 +1525,8 @@ mod tests {
     #[test]
     fn only_these_apps_replaces_desktop_audio() {
         let mut cfg = Config { track_count: 3, ..Config::default() };
-        cfg.devices.insert("out:default".into(), DeviceSel { name: "Default playback device".into(), tracks: [true, true, false, false, false, false] });
-        cfg.devices.insert("in:default".into(), DeviceSel { name: "Default microphone".into(), tracks: [true, false, true, false, false, false] });
+        cfg.devices.insert("out:default".into(), DeviceSel { name: "Default playback device".into(), tracks: [true, true, false, false, false, false], ..Default::default() });
+        cfg.devices.insert("in:default".into(), DeviceSel { name: "Default microphone".into(), tracks: [true, false, true, false, false, false], ..Default::default() });
         let (_, scene) = written("desktop", &mut cfg, &test_monitor());
         assert_eq!(source(&scene, "wasapi_output_capture").len(), 1);
         assert!(source(&scene, "wasapi_process_output_capture").is_empty());
@@ -1420,7 +1565,7 @@ mod tests {
     /// nor one that isn't the default, nor anything when Windows didn't say.
     #[test]
     fn default_device_recorded_once() {
-        let sel = |tracks: [bool; 6]| DeviceSel { name: String::new(), tracks };
+        let sel = |tracks: [bool; 6]| DeviceSel { name: String::new(), tracks, ..Default::default() };
         let t = |bits: u8| std::array::from_fn::<bool, 6, _>(|i| bits & 1 << i != 0);
         let mut devices = BTreeMap::new();
         devices.insert("out:default".to_string(), sel(t(0b001)));
@@ -1437,21 +1582,55 @@ mod tests {
             pairs(&[("in:default", 0b001), ("in:{mic}", 0b100), ("out:default", 0b001), ("out:{headset}", 0b010), ("out:{speakers}", 0b001)])
         );
         let both = devices::Defaults { out: Some("{headset}".into()), mic: Some("{mic}".into()) };
-        assert_eq!(keys(&device_sources(&devices, 3, &both)), pairs(&[("in:default", 0b101), ("out:default", 0b011), ("out:{speakers}", 0b001)]));
+        assert_eq!(keys(&device_sources(&devices, 3, &both)), pairs(&[("in:default", 0b101), ("in:{mic}", 0), ("out:default", 0b011), ("out:{headset}", 0), ("out:{speakers}", 0b001)]));
         // Past the track count nothing is recorded, so nothing is folded.
         assert_eq!(keys(&device_sources(&devices, 1, &both)), pairs(&[("in:default", 0b001), ("out:default", 0b001), ("out:{speakers}", 0b001)]));
         // "default" not ticked: the device is recorded as itself.
         devices.get_mut("out:default").unwrap().tracks = t(0);
-        assert_eq!(keys(&device_sources(&devices, 3, &both)), pairs(&[("in:default", 0b101), ("out:{headset}", 0b010), ("out:{speakers}", 0b001)]));
+        assert_eq!(keys(&device_sources(&devices, 3, &both)), pairs(&[("in:default", 0b101), ("in:{mic}", 0), ("out:{headset}", 0b010), ("out:{speakers}", 0b001)]));
 
-        // In the scene: one playback source and one mic, on the tracks of both.
+        // In the scene: one playback source and one mic, on the tracks of both, and the ones they
+        // stand for on none.
         let mut cfg = Config { track_count: 3, devices: devices.clone(), ..Config::default() };
         cfg.devices.get_mut("out:default").unwrap().tracks = t(0b001);
         let (_, scene) = written_with("dedup", &mut cfg, &test_monitor(), None, &both, false);
         let outs = source(&scene, "wasapi_output_capture");
-        assert_eq!(outs.iter().map(|s| (s["settings"]["device_id"].as_str().unwrap(), s["mixers"].as_u64().unwrap())).collect::<Vec<_>>(), [("default", 0b011), ("{speakers}", 0b001)]);
+        assert_eq!(outs.iter().map(|s| (s["settings"]["device_id"].as_str().unwrap(), s["mixers"].as_u64().unwrap())).collect::<Vec<_>>(), [("default", 0b011), ("{headset}", 0), ("{speakers}", 0b001)]);
         let mics = source(&scene, "wasapi_input_capture");
-        assert_eq!((mics.len(), mics[0]["settings"]["device_id"].as_str(), mics[0]["mixers"].as_u64()), (1, Some("default"), Some(0b101)));
+        assert_eq!(mics.iter().map(|s| (s["settings"]["device_id"].as_str().unwrap(), s["mixers"].as_u64().unwrap())).collect::<Vec<_>>(), [("default", 0b101), ("{mic}", 0)]);
+    }
+
+    /// A mixer back under new IDs, in the running recorder: its sources point at them, on the same
+    /// tracks. The one Windows uses as the default isn't recorded twice, and one that no longer is
+    /// gets its own tracks back.
+    #[test]
+    fn running_sources_follow_a_replug() {
+        let sel = |bits: u8| DeviceSel { name: String::new(), tracks: std::array::from_fn(|i| bits & 1 << i != 0), ..Default::default() };
+        let cfg = |list: &[(&str, u8)]| Config { track_count: 3, devices: list.iter().map(|(k, b)| (k.to_string(), sel(*b))).collect(), ..Config::default() };
+        let own = |list: &[(&str, u32)]| list.iter().map(|(k, m)| (k.to_string(), *m)).collect::<Vec<_>>();
+        let pairs = |list: &[(&str, &str)]| list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let change = |at, id: Option<&str>, mixers| SoundChange { at, device_id: id.map(Into::into), mixers };
+        let def = |id: &str| devices::Defaults { out: Some(id.into()), mic: None };
+        let now = cfg(&[("out:default", 0b001), ("out:{game2}", 0b101), ("in:{mic2}", 0b010)]);
+        let moves = pairs(&[("out:{game}", "out:{game2}"), ("in:{mic}", "in:{mic2}")]);
+        let running = own(&[("in:{mic}", 0b010), ("out:default", 0b001), ("out:{game}", 0b101)]);
+        assert_eq!(sound_changes(&now, &def("{speakers}"), &running, &moves), [change(0, Some("{mic2}"), None), change(2, Some("{game2}"), None)]);
+        // Windows made the new one its default: recorded once, by "default".
+        assert_eq!(sound_changes(&now, &def("{game2}"), &running, &moves), [change(0, Some("{mic2}"), None), change(1, None, Some(0b101)), change(2, Some("{game2}"), Some(0))]);
+        // It was the default when the recorder started, and isn't now.
+        let running = own(&[("in:{mic}", 0b010), ("out:default", 0b101), ("out:{game}", 0)]);
+        assert_eq!(sound_changes(&now, &def("{speakers}"), &running, &moves), [change(0, Some("{mic2}"), None), change(1, None, Some(0b001)), change(2, Some("{game2}"), Some(0b101))]);
+        // Done already, or the same IDs again: nothing. A source that isn't recorded goes silent.
+        let mut running = own(&[("in:{mic2}", 0b010), ("out:default", 0b001), ("out:{game2}", 0b101)]);
+        assert_eq!(sound_changes(&now, &def("{speakers}"), &running, &moves), []);
+        running.push(("in:{off}".into(), 0b1));
+        assert_eq!(sound_changes(&now, &def("{speakers}"), &running, &moves), [change(3, None, Some(0))]);
+        // Two old setups of one mic: one source records it, also when it's looked at again.
+        let moves = pairs(&[("in:{a}", "in:{mic2}"), ("in:{b}", "in:{mic2}")]);
+        let running = own(&[("in:{a}", 0b010), ("in:{b}", 0b010), ("out:default", 0b001), ("out:{game2}", 0b101)]);
+        assert_eq!(sound_changes(&now, &def("{speakers}"), &running, &moves), [change(0, Some("{mic2}"), None), change(1, Some("{mic2}"), Some(0))]);
+        let running = own(&[("in:{mic2}", 0b010), ("in:{mic2}", 0), ("out:default", 0b001), ("out:{game2}", 0b101)]);
+        assert_eq!(sound_changes(&now, &def("{speakers}"), &running, &moves), []);
     }
 
     /// A mic muted with its key is written muted, every mic alike, so a restarted recorder never
@@ -1459,7 +1638,7 @@ mod tests {
     #[test]
     fn muted_mic_starts_muted() {
         let mut cfg = Config::default();
-        cfg.devices.insert("in:{usb}".into(), DeviceSel { name: "USB mic".into(), tracks: [true, false, false, false, false, false] });
+        cfg.devices.insert("in:{usb}".into(), DeviceSel { name: "USB mic".into(), tracks: [true, false, false, false, false, false], ..Default::default() });
         let none = devices::Defaults::default();
         let muted = |scene: &serde_json::Value, id: &str| source(scene, id).iter().map(|s| s.get("muted").and_then(|m| m.as_bool())).collect::<Vec<_>>();
         let (_, scene) = written_with("unmuted", &mut cfg, &test_monitor(), None, &none, false);
@@ -1474,8 +1653,8 @@ mod tests {
     #[test]
     fn mic_mixed_tracks_found() {
         let mut cfg = Config { track_count: 3, ..Config::default() };
-        cfg.devices.insert("out:default".into(), DeviceSel { name: "Speakers".into(), tracks: [true, true, false, false, false, false] });
-        cfg.devices.insert("in:default".into(), DeviceSel { name: "Mic".into(), tracks: [true, false, true, false, true, false] });
+        cfg.devices.insert("out:default".into(), DeviceSel { name: "Speakers".into(), tracks: [true, true, false, false, false, false], ..Default::default() });
+        cfg.devices.insert("in:default".into(), DeviceSel { name: "Mic".into(), tracks: [true, false, true, false, true, false], ..Default::default() });
         cfg.chat_tracks = [false; 6];
         assert_eq!(mic_mixed_tracks(&cfg), 0b001, "track 1 mixed, 2 game only, 3 mic only, 5 past the count");
         cfg.chat_tracks = [false, false, true, false, false, false];
@@ -1497,8 +1676,8 @@ mod tests {
     #[test]
     fn six_tracks_and_voice_chat() {
         let mut cfg = Config { track_count: 6, ..Config::default() };
-        cfg.devices.insert("out:default".into(), DeviceSel { name: "Default playback device".into(), tracks: [true, true, false, false, true, false] });
-        cfg.devices.insert("in:default".into(), DeviceSel { name: "Default microphone".into(), tracks: [true, false, true, false, false, true] });
+        cfg.devices.insert("out:default".into(), DeviceSel { name: "Default playback device".into(), tracks: [true, true, false, false, true, false], ..Default::default() });
+        cfg.devices.insert("in:default".into(), DeviceSel { name: "Default microphone".into(), tracks: [true, false, true, false, false, true], ..Default::default() });
         cfg.chat_tracks = [true, false, false, true, false, false];
         let (basic, scene) = written("six", &mut cfg, &test_monitor());
         assert!(basic.contains("\nRecTracks=63\n"), "{basic}");

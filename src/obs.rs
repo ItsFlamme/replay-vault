@@ -11,7 +11,7 @@ use obws::Client;
 
 use crate::config::Config;
 use crate::save_flow::{self, Save, Stage, Step};
-use crate::{autopause, clips, display, log, media, perf, recorder, toast};
+use crate::{autopause, blank, clips, display, log, media, perf, recorder, remind, sleep, toast};
 
 /// Whether to show the "Clip saved" popup; the UI keeps it in sync with the setting.
 pub static SAVE_POPUP: AtomicBool = AtomicBool::new(true);
@@ -34,6 +34,12 @@ fn buffer_now() -> save_flow::Buffer {
 /// The buffer was seen on or off, with the recorder `reached` or not.
 fn buffer_seen(on: bool, reached: bool) {
     BUFFER.lock().unwrap().seen(on, reached);
+}
+
+/// The recorder's state as the worker sees it (a recorder that's gone or restarting is off).
+fn state_seen(connected: bool, buffer: bool) {
+    crate::REPLAY_ON.store(connected && buffer, Ordering::Relaxed);
+    buffer_seen(connected && buffer, connected);
 }
 
 /// The app turned the buffer on or off, and OBS did it.
@@ -129,28 +135,36 @@ static MIC_MIXED: AtomicU8 = AtomicU8::new(0);
 /// recorder starts with the mic muted.
 pub static MIC_MUTED: AtomicBool = AtomicBool::new(false);
 
-/// The clips folder of the running config; saved-clip paths from the recorder must be inside it.
-static FOLDER: Mutex<String> = Mutex::new(String::new());
+/// The clips folder of the running config, last, after the ones it had before in this run of the
+/// app: a clip can still be on its way to one when it's changed. Saved-clip paths from the
+/// recorder must be inside one of them (`clip_root`).
+static FOLDERS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 
 fn clips_folder() -> std::path::PathBuf {
-    std::path::PathBuf::from(FOLDER.lock().unwrap().clone())
+    FOLDERS.lock().unwrap().last().cloned().unwrap_or_default()
 }
 
-/// Where a new clip or screenshot from `game` belongs: its folder when sorting, else the clips folder.
-fn destination(game: &str) -> std::path::PathBuf {
-    let root = clips_folder();
+fn set_clips_folder(folder: &str) {
+    let mut folders = FOLDERS.lock().unwrap();
+    folders.retain(|f| f != std::path::Path::new(folder));
+    folders.push(folder.into());
+}
+
+/// Where a new clip or screenshot from `game` belongs in the clips folder `root`: its folder when
+/// sorting, else `root` itself.
+fn destination(root: std::path::PathBuf, game: &str) -> std::path::PathBuf {
     if SORT_BY_GAME.load(Ordering::Relaxed) { root.join(game) } else { root }
 }
 
-/// Moves a just-saved clip to where it belongs (the game's folder when sorting, else the clips
+/// Moves a just-saved clip to where it belongs in its clips folder `root` (the game's folder when sorting, else the clips
 /// folder; a replay saved during a full recording lands in the Recordings folder at first) and
 /// puts the game in front of its name, in place of OBS's "Replay" (`clips::placed_stem`): `game`
 /// when the save was asked for, else what's in front now (OBS saved on its own). Keeps it where it
 /// is if the move fails.
-fn place(path: &std::path::Path, game: Option<String>) -> std::path::PathBuf {
+fn place(path: &std::path::Path, root: std::path::PathBuf, game: Option<String>) -> std::path::PathBuf {
     let game = game.unwrap_or_else(clips::saving_folder_name);
     autopause::saved_from(&game);
-    match clips::move_into(path, &destination(&game), &game) {
+    match clips::move_into(path, &destination(root, &game), &game) {
         Ok(p) => p,
         Err(e) => {
             log::write(&format!("Couldn't move {} into its folder: {e}", path.display()));
@@ -171,15 +185,14 @@ fn feedback(title: &str, detail: String, clip: Option<&std::path::Path>) {
     }
 }
 
-/// Whether `path` is a video file inside the clips folder. The path comes over the WebSocket, so
-/// anything else (another program on the port, a confused recorder) is never cut or moved.
-fn is_our_clip(path: &std::path::Path) -> bool {
+/// The clips folder (the current one, or one from before a change) the video file `path` is inside.
+/// The path comes over the WebSocket, so anything else (another program on the port, a confused
+/// recorder) is never cut or moved.
+fn clip_root(path: &std::path::Path) -> Option<std::path::PathBuf> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let folder = FOLDER.lock().unwrap().clone();
-    match (std::fs::canonicalize(path), std::fs::canonicalize(&folder)) {
-        (Ok(p), Ok(f)) => matches!(ext.as_str(), "mp4" | "mkv" | "mov") && p.starts_with(f),
-        _ => false,
-    }
+    let real = std::fs::canonicalize(path).ok().filter(|_| matches!(ext.as_str(), "mp4" | "mkv" | "mov"))?;
+    let folders = FOLDERS.lock().unwrap().clone();
+    folders.into_iter().rev().find(|f| std::fs::canonicalize(f).is_ok_and(|f| real.starts_with(f)))
 }
 
 /// Below this much free space on the clips drive, warn (OBS fails quietly on a full disk).
@@ -201,6 +214,15 @@ impl Frames {
             render_lagged: self.render_lagged + o.render_lagged,
             encoded: self.encoded + o.encoded,
             encode_skipped: self.encode_skipped + o.encode_skipped,
+        }
+    }
+
+    fn less(self, o: Frames) -> Frames {
+        Frames {
+            rendered: self.rendered.saturating_sub(o.rendered),
+            render_lagged: self.render_lagged.saturating_sub(o.render_lagged),
+            encoded: self.encoded.saturating_sub(o.encoded),
+            encode_skipped: self.encode_skipped.saturating_sub(o.encode_skipped),
         }
     }
 
@@ -246,6 +268,30 @@ fn with_session(f: impl FnOnce(&mut Session)) {
 fn recorder_restarted(s: &mut Session) {
     s.done = s.done.add(s.live);
     s.live = Frames::default();
+}
+
+/// OBS's frame counters without what they went up by while the PC slept, which OBS takes for frames
+/// it missed. Kept also while there's no session, as the next one counts from the recorder's start.
+#[derive(Default)]
+struct Awake {
+    /// As OBS last gave them, and how much of that was the sleep's.
+    seen: Frames,
+    slept: Frames,
+}
+
+impl Awake {
+    /// The counters are at `now`; `after_sleep`: they went up as the PC slept.
+    fn count(&mut self, now: Frames, after_sleep: bool) -> Frames {
+        // Another recorder run: it counts from zero.
+        if now.rendered < self.seen.rendered {
+            *self = Awake::default();
+        }
+        if after_sleep {
+            self.slept = self.slept.add(now.less(self.seen));
+        }
+        self.seen = now;
+        now.less(self.slept)
+    }
 }
 
 fn summary(s: &Session) -> String {
@@ -441,10 +487,281 @@ fn revive_step(tries: u32, since_try: Duration, restart_due: bool) -> Revive {
     }
 }
 
+/// What's still to be done since the PC woke.
+struct Wake {
+    /// When it woke, and when the recorder thread heard.
+    at: Instant,
+    heard: Instant,
+    tries: u32,
+}
+
+/// The next step after the PC slept.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum WakeStep {
+    /// Nothing is left to do.
+    Done,
+    Wait,
+    /// Stop instant replay and start it again, which clears what it kept.
+    StartOver,
+    /// It doesn't stop: restart the recorder.
+    Restart,
+}
+
+/// How long a clip still being saved from before the sleep is waited for.
+const WAKE_SAVE_WAIT: Duration = Duration::from_secs(30);
+
+/// `WakeStep` after `tries` tries, the PC having woken `since` ago: instant replay is to be on
+/// (`want`) and runs (`on`), and a clip is still being `saving`. Turned off or paused it kept
+/// nothing and stays so; off although it's wanted, the watchdog turns it on.
+fn wake_step(want: bool, on: bool, saving: bool, since: Duration, tries: u32) -> WakeStep {
+    match tries {
+        _ if !want => WakeStep::Done,
+        0 if !on => WakeStep::Done,
+        _ if saving && since < WAKE_SAVE_WAIT => WakeStep::Wait,
+        // Also when it's off by now: the last try stopped it.
+        0..3 => WakeStep::StartOver,
+        _ if on => WakeStep::Restart,
+        _ => WakeStep::Done,
+    }
+}
+
+/// Stops instant replay (`stop`), waits until OBS has it no longer `running` and starts it again
+/// (`start`). False if it was still stopping after `STOP_LOOKS` looks.
+async fn start_over(stop: impl AsyncFnOnce() -> anyhow::Result<()>, mut running: impl AsyncFnMut() -> anyhow::Result<bool>, start: impl AsyncFnOnce() -> anyhow::Result<()>) -> anyhow::Result<bool> {
+    if let Err(e) = stop().await
+        && !e.downcast_ref().is_some_and(|e| already(false, e))
+    {
+        return Err(e);
+    }
+    let mut looks = 1;
+    while running().await? {
+        if looks == STOP_LOOKS {
+            return Ok(false);
+        }
+        looks += 1;
+        tokio::time::sleep(STOP_LOOK).await;
+    }
+    start().await?;
+    Ok(true)
+}
+
+const STOP_LOOKS: u32 = 20;
+const STOP_LOOK: Duration = Duration::from_millis(250);
+
 /// Whether OBS refused to turn instant replay `on` (or off) only because it already is.
 fn already(on: bool, e: &obws::error::Error) -> bool {
     use obws::responses::StatusCode;
     matches!(e, obws::error::Error::Api { code, .. } if *code == if on { StatusCode::OutputRunning } else { StatusCode::OutputNotRunning })
+}
+
+/// The full recording, as OBS says it is. OBS takes a request to start one without waiting for it
+/// to start, and one can stop by itself (a full drive, an encoder error), so this follows OBS's own
+/// events (the listener) and what the health check sees, never the request alone.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Rec {
+    Off,
+    /// Asked for `at`; `begun` once OBS said it's starting it.
+    Asked { at: Instant, begun: bool },
+    On,
+    /// The app asked OBS to stop it.
+    Stopping,
+}
+
+/// What OBS said about the full recording: its events, or whether it runs when asked.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RecSeen {
+    Starting,
+    Started,
+    Stopped,
+    Running(bool),
+}
+
+/// A change in the full recording the user hears of.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RecNews {
+    Started,
+    /// It was asked for and didn't start.
+    NotStarted,
+    /// It stopped, and the app didn't ask for that.
+    StoppedItself,
+}
+
+/// What a press of the recording key does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RecPress {
+    Start,
+    Stop,
+    /// The last press is still starting it.
+    Wait,
+}
+
+/// A recording OBS said nothing about this long after it was asked for was refused (OBS shows only
+/// itself why: no folder, no space). One it began starting gets longer, for a slow drive.
+const REC_TAKEN_WITHIN: Duration = Duration::from_secs(4);
+const REC_STARTED_WITHIN: Duration = Duration::from_secs(10);
+
+impl Rec {
+    /// OBS said `what`: the state follows, and the change to tell the user of, if any.
+    fn seen(&mut self, what: RecSeen, now: Instant) -> Option<RecNews> {
+        let (next, news) = match (*self, what) {
+            (Rec::Asked { at, .. }, RecSeen::Starting) => (Rec::Asked { at, begun: true }, None),
+            // Still running while it's being stopped isn't news.
+            (Rec::On | Rec::Stopping, RecSeen::Started | RecSeen::Running(true)) => return None,
+            (_, RecSeen::Started | RecSeen::Running(true)) => (Rec::On, Some(RecNews::Started)),
+            // Before OBS began starting this one, a stop is the last one's.
+            (Rec::Asked { begun: false, .. }, RecSeen::Stopped) => return None,
+            (Rec::Asked { .. }, RecSeen::Stopped) => (Rec::Off, Some(RecNews::NotStarted)),
+            (Rec::Asked { at, begun }, RecSeen::Running(false)) => {
+                let within = if begun { REC_STARTED_WITHIN } else { REC_TAKEN_WITHIN };
+                if now.saturating_duration_since(at) < within {
+                    return None;
+                }
+                (Rec::Off, Some(RecNews::NotStarted))
+            }
+            (Rec::On, RecSeen::Stopped | RecSeen::Running(false)) => (Rec::Off, Some(RecNews::StoppedItself)),
+            (Rec::Stopping, RecSeen::Stopped | RecSeen::Running(false)) => (Rec::Off, None),
+            (Rec::Off, _) | (_, RecSeen::Starting) => return None,
+        };
+        *self = next;
+        news
+    }
+
+    /// The recorder was reached again and says it's `active`: a stop it never answered didn't take.
+    fn reached(&mut self, active: bool) {
+        if active && *self == Rec::Stopping {
+            *self = Rec::On;
+        }
+    }
+
+    /// What a press does now, with OBS saying whether one is `running`.
+    fn press(self, running: bool) -> RecPress {
+        match self {
+            _ if running => RecPress::Stop,
+            Rec::Asked { .. } => RecPress::Wait,
+            _ => RecPress::Start,
+        }
+    }
+}
+
+/// The full recording, for the worker, the listener and `recorder::finish_recording`. Locked only
+/// to read or update it.
+static REC: Mutex<Rec> = Mutex::new(Rec::Off);
+/// Where OBS's log ended when a recording was last asked for: a reason is looked for after it.
+static REC_LOG: Mutex<Option<recorder::LogMark>> = Mutex::new(None);
+/// OBS's folder was set to Recordings for a full recording and not back to the clips folder yet.
+static REC_FOLDER_SET: AtomicBool = AtomicBool::new(false);
+
+fn rec_now() -> Rec {
+    *REC.lock().unwrap()
+}
+
+fn rec_set(rec: Rec) {
+    *REC.lock().unwrap() = rec;
+}
+
+/// The app is about to stop the full recording: its end isn't a surprise.
+pub fn recording_ending() {
+    rec_set(Rec::Stopping);
+}
+
+/// OBS said `what` about the full recording: the app and the user are told what changed.
+fn rec_seen(what: RecSeen, send: &dyn Fn(Event)) {
+    let news = REC.lock().unwrap().seen(what, Instant::now());
+    if let Some(news) = news {
+        rec_news(news, None, send);
+    }
+}
+
+/// Tells the app and the user of `news`, with `why` it isn't recording or what OBS logged about it.
+fn rec_news(news: RecNews, why: Option<&str>, send: &dyn Fn(Event)) {
+    send(Event::Recording(news == RecNews::Started));
+    let title = match news {
+        RecNews::Started => {
+            feedback("Recording", "Press the key again to stop".into(), None);
+            return send(Event::Status("Recording started.".into()));
+        }
+        RecNews::NotStarted => "Recording didn't start",
+        RecNews::StoppedItself => "Recording stopped",
+    };
+    with_session(|s| s.errors += 1);
+    let mark = REC_LOG.lock().unwrap().clone().unwrap_or_default();
+    let why = why.map(str::to_string).or_else(|| recorder::obs_error_since(&mark, recorder::About::Recording).map(|l| format!("OBS says: {}", without_source(&l))));
+    toast::show(toast::Kind::Warning, title, why.clone().unwrap_or_else(|| "Open Replay Vault to see more".into()));
+    let by_itself = if news == RecNews::StoppedItself { " by itself. What it recorded until then is in the Recordings folder" } else { "" };
+    send(Event::Status(format!("{title}{by_itself}. {}", why.unwrap_or_else(|| "Check the free space on the clips drive and the OBS log.".into()))));
+}
+
+/// An OBS log line without the "[part of OBS] " in front, which leaves no room in a popup.
+fn without_source(line: &str) -> &str {
+    if line.starts_with('[') { line.split_once("] ").map_or(line, |(_, rest)| rest) } else { line }
+}
+
+/// The recorder is gone or was closed: so is a full recording it was making (`why`, when that's
+/// news to the user).
+fn rec_lost(why: Option<&str>, send: &dyn Fn(Event)) {
+    let was = std::mem::replace(&mut *REC.lock().unwrap(), Rec::Off);
+    // A new recorder starts with the clips folder set.
+    REC_FOLDER_SET.store(false, Ordering::Relaxed);
+    if why.is_some() && matches!(was, Rec::On | Rec::Asked { .. }) {
+        rec_news(if was == Rec::On { RecNews::StoppedItself } else { RecNews::NotStarted }, why, send);
+    }
+}
+
+/// Asks OBS whether a full recording runs, for a start or stop whose event didn't come, and sets
+/// OBS's folder back to the clips folder after one that ended by itself. `reached`: OBS was just
+/// connected to (`Rec::reached`).
+async fn check_recording(c: &Client, reached: bool, send: &dyn Fn(Event)) {
+    let before = rec_now();
+    let Ok(status) = ask(c.recording().status()).await else { return };
+    if reached {
+        REC.lock().unwrap().reached(status.active);
+    }
+    let before = if reached { rec_now() } else { before };
+    // An event that came meanwhile is newer than this answer.
+    if rec_now() == before {
+        rec_seen(RecSeen::Running(status.active), send);
+    }
+    if !status.active && rec_now() == Rec::Off && REC_FOLDER_SET.load(Ordering::Relaxed) && ask(c.config().set_record_directory(&clips_folder().display().to_string())).await.is_ok() {
+        REC_FOLDER_SET.store(false, Ordering::Relaxed);
+    }
+}
+
+/// What the key that flips instant replay asks for: the other way from how it runs (`buffer`), or
+/// with no recorder `connected` from how it's wanted (`want`), as it then never runs.
+fn toggled(connected: bool, buffer: bool, want: bool) -> bool {
+    if connected { !buffer } else { !want }
+}
+
+/// Turns instant replay `on` or off, `by_hand` or by auto-pause. What's asked for is remembered in
+/// `want` first: with no recorder to ask (false), or one that fails, it's carried out once the
+/// recorder is there (the connect and the health check in `run`). A pause while it's to be off
+/// already does nothing, so replay the user turned off isn't taken for paused.
+async fn set_replay(client: Option<&Client>, on: bool, by_hand: bool, want: &mut bool) -> anyhow::Result<bool> {
+    if !by_hand && !on && !*want {
+        return Ok(client.is_some());
+    }
+    *want = on;
+    autopause::replay_set(on, by_hand);
+    let Some(c) = client else { return Ok(false) };
+    let done = if on { c.replay_buffer().start().await } else { c.replay_buffer().stop().await };
+    // Already on (or off) is what was asked for.
+    match done {
+        Err(e) if !already(on, &e) => return Err(e.into()),
+        Err(_) => buffer_seen(on, true),
+        Ok(()) => buffer_set(on),
+    }
+    Ok(true)
+}
+
+/// Turns instant replay off if it's on (`buffer`) but not wanted: the recorder always starts with
+/// it on, sometimes a moment after it can be reached, and a request to turn it off can fail.
+/// Whether it's on after.
+async fn keep_off(c: &Client, buffer: bool, want: bool) -> bool {
+    if buffer && !want && ask(c.replay_buffer().stop()).await.is_ok() {
+        buffer_set(false);
+        return false;
+    }
+    buffer
 }
 
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
@@ -462,6 +779,9 @@ pub enum Cmd {
     ToggleReplay,
     ToggleRecord,
     ToggleMic,
+    /// Sound devices came or went: the device settings now, and the ones that got a new ID (from,
+    /// to). The running recorder follows without a restart, so the replay so far is kept.
+    Devices { devices: std::collections::BTreeMap<String, crate::config::DeviceSel>, moves: Vec<(String, String)> },
     /// Save a PNG of the screen next to the clips.
     Screenshot,
     /// OBS's save key was pressed `at` (when the hotkey thread noticed it), in the replay buffer's
@@ -482,13 +802,18 @@ pub enum Event {
     State { connected: bool, buffer: bool },
     /// The encoder skipped `frames` this recorder run, at Encoder effort `effort` (not the lightest).
     EncoderSkipped { frames: u64, effort: u8 },
-    /// A full recording started or stopped.
+    /// A full recording started or stopped (OBS said so, `Rec`).
     Recording(bool),
     /// The mic was muted or unmuted (for this session, through recorder restarts).
     MicMuted(bool),
+    /// The recorder follows the sound devices as they are now (`Cmd::Devices`).
+    DevicesFollowed,
     /// A save failed and the moment can be saved again until then (the status box and the tray
     /// offer it); None once a new save starts or a clip lands.
     SaveAgain(Option<Instant>),
+    /// A saved clip is black: which one, the likely reason and what to try. None once one has a
+    /// picture again.
+    Black(Option<String>),
 }
 
 /// Mutes or unmutes every mic the recorder records, all alike so none is left half muted. Errs if
@@ -498,6 +823,69 @@ async fn set_mics(c: &Client, mute: bool) -> anyhow::Result<()> {
     anyhow::ensure!(!mics.is_empty(), "No mic is being recorded (pick one on the Audio page)");
     for m in &mics {
         ask(c.inputs().set_muted((&m.id).into(), mute)).await?;
+    }
+    Ok(())
+}
+
+/// Runs `follow` with the device moves the recorder doesn't follow yet, if there are any (none may
+/// have a new ID). They're done once that worked, and stay for the next try if not. Whether it's
+/// done now.
+async fn follow_pending(pending: &mut Option<Vec<(String, String)>>, follow: impl AsyncFnOnce(&[(String, String)]) -> anyhow::Result<()>) -> anyhow::Result<bool> {
+    let Some(moves) = pending else { return Ok(false) };
+    follow(moves).await?;
+    *pending = None;
+    Ok(true)
+}
+
+/// Runs `step` for each of `list`, going on past one that fails; the first error comes back at the
+/// end. A recorder that doesn't answer at all isn't asked again for each.
+async fn each<T>(list: impl IntoIterator<Item = T>, mut step: impl AsyncFnMut(T) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let mut failed = Ok(());
+    for item in list {
+        if let Err(e) = step(item).await {
+            let stop = e.is::<NoAnswer>();
+            failed = failed.and(Err(e));
+            if stop {
+                break;
+            }
+        }
+    }
+    failed
+}
+
+/// Brings the running recorder's sound sources in line with the devices there are now
+/// (`recorder::sound_changes`). A device back under the same ID needs nothing: OBS's own source
+/// tries it again every 3 s, for as long as it's gone.
+async fn follow_devices(c: &Client, cfg: &Config, moves: &[(String, String)]) -> anyhow::Result<()> {
+    let mut inputs = Vec::new();
+    for (kind, input) in [("out", "wasapi_output_capture"), ("in", "wasapi_input_capture")] {
+        inputs.extend(ask(c.inputs().list(Some(input))).await?.into_iter().map(|i| (kind, i.id)));
+    }
+    let (mut ids, mut sources) = (Vec::new(), Vec::new());
+    let read = each(inputs, async |(kind, id)| {
+        let set = ask(c.inputs().settings::<serde_json::Value>((&id).into())).await?.settings;
+        let tracks = ask(c.inputs().audio_tracks((&id).into())).await?;
+        let mixers = (0..6).filter(|&t| tracks[t]).map(|t| 1 << t).sum();
+        sources.push((format!("{kind}:{}", set["device_id"].as_str().unwrap_or("default")), mixers));
+        ids.push(id);
+        Ok(())
+    }).await;
+    let mut changes = recorder::sound_changes(cfg, &crate::devices::defaults(), &sources, moves);
+    // Those that go silent first, so nothing is recorded twice in between.
+    changes.sort_by_key(|change| change.mixers != Some(0));
+    let done = each(&changes, async |change| {
+        let id = &ids[change.at];
+        if let Some(mixers) = change.mixers {
+            ask(c.inputs().set_audio_tracks(id.into(), std::array::from_fn(|t| Some(mixers & 1 << t != 0)))).await?;
+        }
+        if let Some(device) = &change.device_id {
+            ask(c.inputs().set_settings(obws::requests::inputs::SetSettings { input: id.into(), settings: &serde_json::json!({ "device_id": device }), overlay: Some(true) })).await?;
+        }
+        Ok(())
+    }).await;
+    read.and(done)?;
+    if !changes.is_empty() {
+        log::write(&format!("Sound devices changed: {} of the recorder's {} sound sources follow.", changes.len(), sources.len()));
     }
     Ok(())
 }
@@ -534,10 +922,10 @@ fn refusal(connected: bool, buffer: bool, starting: bool, paused: bool) -> Optio
     }
 }
 
-/// The recorder's replay files (as it named them) that can be `flow`'s, with their size and
-/// whether a writer still has them open: what a save in progress has on disk.
-fn save_files(flow: &Save) -> Vec<save_flow::Seen> {
-    recorder_files(&clips_folder())
+/// The recorder's replay files (as it named them) in `folder` that can be `flow`'s, with their size
+/// and whether a writer still has them open: what a save in progress has on disk.
+fn save_files(flow: &Save, folder: &std::path::Path) -> Vec<save_flow::Seen> {
+    recorder_files(folder)
         .into_iter()
         .filter(|path| recorder_named(path) == Some(Named::Replay))
         .map(|path| save_flow::Seen { len: std::fs::metadata(&path).map_or(0, |m| m.len()), held: false, replay: true, path })
@@ -555,6 +943,38 @@ fn recorder_seen(folder: &std::path::Path) -> Vec<save_flow::Seen> {
         .collect()
 }
 
+/// Splits `found` into the files the app's own recorder finished writing (`written`) and the rest:
+/// another OBS's, old ones, or one cut off. The rest is never renamed, moved or announced.
+fn by_our_recorder(found: Vec<std::path::PathBuf>, written: &recorder::ReplaysWritten) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let (ours, others): (Vec<_>, Vec<_>) = found.into_iter().partition(|p| written.has(p));
+    if !others.is_empty() {
+        log::write(&format!("Left {} as they are, not known to be written by this app's recorder.", crate::count(others.len(), "video")));
+    }
+    (ours, others)
+}
+
+/// The files a save `since_press` ago seemed to have written are let go: why it failed, if it did.
+/// Not with one of them the recorder's own (`ours`), nor while its real file may still show up;
+/// after that, one that doesn't play (`broken`) is taken for what's left of it.
+fn not_written(ours: bool, since_press: Duration, broken: impl FnOnce() -> bool) -> Option<save_flow::Failure> {
+    if ours || since_press < save_flow::NO_FILE_FOR {
+        return None;
+    }
+    Some(if broken() { save_flow::Failure::Unfinished } else { save_flow::Failure::NoFile })
+}
+
+/// The recorder's files that are new to the listener when it connects: `files` in the clips folder
+/// `folder` now, but the ones `known` (the folder looked at last time, and what was there). After a
+/// change of folder nothing in the new one is known, and the old one is looked at once more, for a
+/// clip that was still on its way there. Nothing the first time.
+fn new_since(known: Option<&(std::path::PathBuf, save_flow::Before)>, folder: &std::path::Path, files: &[save_flow::Seen]) -> Vec<save_flow::Seen> {
+    let Some((was, before)) = known else { return Vec::new() };
+    if was == folder {
+        return files.iter().filter(|f| !before.has(f)).cloned().collect();
+    }
+    recorder_seen(was).into_iter().filter(|f| !before.has(f)).chain(files.iter().cloned()).collect()
+}
+
 /// What came of `Saving::begin`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Begun {
@@ -567,10 +987,11 @@ enum Begun {
 }
 
 /// The worker's side of the save flow (`save_flow`): the save on its way (or the last one, while
-/// it can be saved again), when it was last looked at, whether the app offers to save it again,
-/// and where OBS's log ended at its press (only what OBS logged after is quoted with a failure).
+/// it can be saved again) and the clips folder it's written to (which may change meanwhile), when it
+/// was last looked at, whether the app offers to save it again, and where OBS's log ended at its press (only what OBS logged after is quoted with a failure).
 struct Saving {
     flow: Option<Save>,
+    folder: std::path::PathBuf,
     looked: Instant,
     offered: bool,
     log: recorder::LogMark,
@@ -578,7 +999,7 @@ struct Saving {
 
 impl Default for Saving {
     fn default() -> Self {
-        Saving { flow: None, looked: Instant::now(), offered: false, log: recorder::LogMark::default() }
+        Saving { flow: None, folder: Default::default(), looked: Instant::now(), offered: false, log: recorder::LogMark::default() }
     }
 }
 
@@ -597,7 +1018,8 @@ impl Saving {
         }
         // OBS took it: an earlier failed save's offer goes.
         self.withdraw_offer(send);
-        let before = save_flow::Before::at_press(&recorder_seen(&clips_folder()), self.flow.as_ref());
+        self.folder = clips_folder();
+        let before = save_flow::Before::at_press(&recorder_seen(&self.folder), self.flow.as_ref());
         let known = self.flow.as_ref().map(|f| f.own().clone()).unwrap_or_default();
         let landed = {
             let mut saves = SAVES.lock().unwrap();
@@ -636,7 +1058,7 @@ impl Saving {
     fn tick(&mut self, cfg: Option<&Config>, events: &Sender<Event>, repaint: &Repaint, send: &dyn Fn(Event)) -> anyhow::Result<Option<String>> {
         self.looked = Instant::now();
         let Some(flow) = self.flow.as_mut() else { return Ok(None) };
-        let files = if flow.is_active() { save_files(flow) } else { Vec::new() };
+        let files = if flow.is_active() { save_files(flow, &self.folder) } else { Vec::new() };
         // Read after the files: a clip moved into place in between is counted already.
         let (landed, unfinished) = press_outcome(flow.at);
         let look = save_flow::Look { now: Instant::now(), landed, unfinished, buffer: buffer_now(), files: &files };
@@ -659,9 +1081,17 @@ impl Saving {
                 return Ok(None);
             }
             Step::Adopt(paths) => {
-                let taken = handle_found(paths, events, repaint) > 0;
-                flow.adopted(taken, Instant::now());
-                return Ok(None);
+                let (ours, others) = by_our_recorder(paths, &recorder::replays_written());
+                match not_written(!ours.is_empty(), flow.at.elapsed(), || others.iter().any(|p| unplayable(p).is_some())) {
+                    None => {
+                        let taken = handle_found(ours, events, repaint) > 0;
+                        flow.adopted(taken, Instant::now());
+                        return Ok(None);
+                    }
+                    Some(why) => {
+                        flow.fail(why);
+                    }
+                }
             }
             Step::Saved => {
                 self.flow = None;
@@ -721,6 +1151,8 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
     let mut cfg: Option<Config> = None;
     let mut last_launch = Instant::now();
     let mut watching = false;
+    // Devices that came or went and the running recorder doesn't follow yet, with their moves.
+    let mut devices_moved: Option<Vec<(String, String)>> = None;
     // Whether the replay buffer should be on, and when we connected (to spot a buffer that never
     // starts), with where OBS's log ended then (what it logged since is quoted when it doesn't).
     let mut want_buffer = false;
@@ -744,6 +1176,11 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
     // Since when the recorder hasn't answered (None while it does or was just started), when to
     // look next whether its process is there, and restarts of one that runs but doesn't work.
     let (mut unreachable_since, mut look, mut rescue): (Option<Instant>, _, Rescue) = (None, Backoff::new(), Rescue::default());
+    // The PC woke, and what instant replay kept still holds the time it slept.
+    let mut woke: Option<Wake> = None;
+    let mut awake = Awake::default();
+    // Since when there's been no recorder to talk to, whatever was tried meanwhile (`remind`).
+    let mut down_since: Option<Instant> = None;
 
     // Everything shown in the footer also goes to the app log, along with on/off changes.
     // State is only sent when it changes: the window drains events only while it's open, so
@@ -752,9 +1189,8 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
         match &e {
             Event::Status(s) => log::write(s),
             &Event::State { connected, buffer } => {
-                // Every change the worker sees in the buffer passes here (a recorder that's gone
-                // or restarting is sent as off).
-                buffer_seen(connected && buffer, connected);
+                // Every change the worker sees in the buffer passes here.
+                state_seen(connected, buffer);
                 let (was_connected, was_buffer) = last_state.replace((connected, buffer));
                 if (connected, buffer) == (was_connected, was_buffer) {
                     return;
@@ -767,7 +1203,7 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                 }
             }
             Event::EncoderSkipped { frames, .. } => log::write(&format!("The encoder skipped {frames} frames; suggesting a lighter Encoder effort.")),
-            Event::Recording(_) | Event::MicMuted(_) | Event::SaveAgain(_) => {}
+            Event::Recording(_) | Event::MicMuted(_) | Event::DevicesFollowed | Event::SaveAgain(_) | Event::Black(_) => {}
         }
         let _ = events.send(e);
         repaint();
@@ -794,9 +1230,24 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
             watching = true;
         }
         let cmd = match cmd {
-            Some(Cmd::ToggleReplay) => Some(Cmd::SetReplay(!last_state.get().1)),
+            Some(Cmd::ToggleReplay) => Some(Cmd::SetReplay(toggled(client.is_some(), last_state.get().1, want_buffer))),
             c => c,
         };
+        if let Some(w) = sleep::take_woke()
+            && cfg.is_some()
+        {
+            log::write(&format!("The PC woke{}; checking the recorder.", w.slept.map(|t| format!(" after {} min", t.as_secs() / 60)).unwrap_or_default()));
+            let now = Instant::now();
+            woke = Some(Wake { at: w.at, heard: now, tries: 0 });
+            // Waits from before counted the sleep too: a recorder that's just waking isn't stuck.
+            (connected_at, look) = (now, Backoff::new());
+            (unreachable_since, down_since) = (unreachable_since.map(|_| now), down_since.map(|_| now));
+        }
+        let starts = matches!(cmd, Some(Cmd::Start(_)));
+        if starts {
+            // Closing the last one and starting this one can take a while.
+            remind::stands(remind::Standing::Starting, want_buffer);
+        }
         // Turned on or off by the user (the switch, the tray, the key), not by auto-pause.
         let by_hand = matches!(cmd, Some(Cmd::SetReplay(_)));
         // A command that hangs counts as a recorder that's gone. A start has its own limits, and
@@ -820,9 +1271,11 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                     }
                     follow = None;
                     send(Event::State { connected: false, buffer: false });
+                    send(Event::Recording(false));
                     begin_session();
                     with_session(recorder_restarted);
-                    *FOLDER.lock().unwrap() = new_cfg.folder.clone();
+                    set_clips_folder(&new_cfg.folder);
+                    blank::recording_with(&new_cfg);
                     TRACKS.store(new_cfg.track_count.clamp(1, 6), Ordering::Relaxed);
                     MIC_MIXED.store(recorder::mic_mixed_tracks(&new_cfg), Ordering::Relaxed);
                     // Instant replay starts on at first; after that new settings keep it as it
@@ -830,8 +1283,15 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                     want_buffer = want_buffer || cfg.is_none();
                     // Set first, so a start that fails is tried again by the health check, every 20 s.
                     (last_launch, unreachable_since) = (Instant::now(), None);
+                    // It starts with the devices as they are in these settings; whoever waits for
+                    // them hears so once it's connected.
+                    if let Some(moves) = &mut devices_moved {
+                        moves.clear();
+                    }
                     let new_cfg = cfg.insert(*new_cfg);
-                    recorder::restart(new_cfg)?;
+                    let restarted = recorder::restart(new_cfg);
+                    rec_lost(None, &send);
+                    restarted?;
                     (reported_stuck, reported_no_connect, revive_tries, told_stopped, seen_on) = (false, false, 0, false, false);
                     Ok(Some("Starting the recorder...".into()))
                 }
@@ -868,6 +1328,10 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                     let buffer = replay_on(client.as_ref(), last_state.get().1, &send).await;
                     let starting = cfg.is_some() && last_launch.elapsed() < Duration::from_secs(60);
                     if let Some((title, detail, why)) = refusal(client.is_some(), buffer, starting, autopause::PAUSED.load(Ordering::Relaxed)) {
+                        // Pressed just before the recorder closed, and seen only now: it was saved.
+                        if SAVES.lock().unwrap().landings.take_since(at, &save_flow::Before::default(), None).is_some() {
+                            return Ok(None);
+                        }
                         toast::show(toast::Kind::Warning, title, detail.into());
                         return Ok(Some(format!("The save key was pressed while {why}; nothing was saved.")));
                     }
@@ -884,17 +1348,13 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                     Ok(None)
                 }
                 Some(Cmd::SetReplay(on) | Cmd::AutoReplay(on)) => {
-                    let c = client.as_ref().ok_or_else(|| anyhow::anyhow!("The recorder is still starting"))?;
-                    let done = if on { c.replay_buffer().start().await } else { c.replay_buffer().stop().await };
-                    // Already on (or off) is what was asked for.
-                    match done {
-                        Err(e) if !already(on, &e) => return Err(e.into()),
-                        Err(_) => buffer_seen(on, true),
-                        Ok(()) => buffer_set(on),
-                    }
-                    autopause::replay_set(on, by_hand);
-                    (want_buffer, reported_stuck, connected_at, revive_tries, told_stopped, seen_on) = (on, false, Instant::now(), 0, false, false);
+                    // The watchdog starts over with what's wanted now, also when this try fails.
+                    (reported_stuck, connected_at, revive_tries, seen_on) = (false, Instant::now(), 0, false);
                     connected_log = recorder::log_mark();
+                    if !set_replay(client.as_ref(), on, by_hand, &mut want_buffer).await? {
+                        return Ok(Some(if on { "Instant replay turns on once the recorder is running." } else { "Instant replay stays off once the recorder is running." }.into()));
+                    }
+                    told_stopped = false;
                     if on {
                         begin_session();
                     } else {
@@ -906,8 +1366,24 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                 Some(Cmd::ToggleRecord) => {
                     let c = client.as_ref().ok_or_else(|| anyhow::anyhow!("The recorder is still starting"))?;
                     let root = clips_folder();
-                    if c.recording().status().await?.active {
-                        let path = c.recording().stop().await?;
+                    let running = c.recording().status().await?.active;
+                    // One that stopped by itself a moment ago: said first, then this press starts.
+                    if !running && rec_now() == Rec::On {
+                        rec_seen(RecSeen::Running(false), &send);
+                    }
+                    let press = rec_now().press(running);
+                    if press == RecPress::Wait {
+                        Ok(Some("The recording is still starting.".into()))
+                    } else if press == RecPress::Stop {
+                        recording_ending();
+                        let path = match c.recording().stop().await {
+                            Ok(path) => path,
+                            Err(e) => {
+                                // Still running, as far as OBS said; the health check looks again.
+                                rec_set(Rec::On);
+                                return Err(e.into());
+                            }
+                        };
                         recorder::recording_stopped(&path);
                         // Stopped and saved, whatever happens to the folder change below.
                         send(Event::Recording(false));
@@ -923,30 +1399,46 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                             }
                             tokio::time::sleep(Duration::from_millis(250)).await;
                         }
+                        REC_FOLDER_SET.store(false, Ordering::Relaxed);
                         Ok(Some(format!("Recording saved: {path}")))
                     } else {
                         // OBS has one output folder for recordings and replays alike; replays saved
                         // meanwhile are moved back out when they land.
                         let dir = root.join("Recordings");
                         std::fs::create_dir_all(&dir)?;
+                        *REC_LOG.lock().unwrap() = Some(recorder::log_mark());
+                        REC_FOLDER_SET.store(true, Ordering::Relaxed);
                         c.config().set_record_directory(&dir.display().to_string()).await?;
+                        // Set first: OBS's events can come before its answer. The app and the user
+                        // hear of it once OBS says it started (`rec_seen`).
+                        rec_set(Rec::Asked { at: Instant::now(), begun: false });
                         if let Err(e) = c.recording().start().await {
-                            // Not recording after all: replays go on landing in the clips folder.
-                            if let Err(back) = c.config().set_record_directory(&root.display().to_string()).await {
-                                log::write(&format!("Couldn't point replays back at the clips folder: {back}"));
-                            }
+                            // Not recording after all: the health check points replays back at the
+                            // clips folder.
+                            rec_set(Rec::Off);
                             return Err(e.into());
                         }
-                        send(Event::Recording(true));
-                        feedback("Recording", "Press the key again to stop".into(), None);
-                        Ok(Some("Recording started.".into()))
+                        Ok((rec_now() != Rec::On).then(|| "Starting the recording...".into()))
                     }
+                }
+                Some(Cmd::Devices { devices, moves }) => {
+                    let Some(cfg) = &mut cfg else { return Ok(None) };
+                    cfg.devices = devices;
+                    // Kept until it's done: with no recorder to ask it's done once connected, and
+                    // with one that fails the health check tries again.
+                    devices_moved.get_or_insert_default().extend(moves);
+                    if let Some(c) = &client
+                        && follow_pending(&mut devices_moved, async |moves| follow_devices(c, cfg, moves).await).await.map_err(|e| e.context("The recorder couldn't follow the sound devices yet; trying again"))?
+                    {
+                        send(Event::DevicesFollowed);
+                    }
+                    Ok(None)
                 }
                 Some(Cmd::Screenshot) => {
                     let c = client.as_ref().ok_or_else(|| anyhow::anyhow!("The recorder is still starting"))?;
                     let game = clips::saving_folder_name();
                     autopause::saved_from(&game);
-                    let dir = destination(&game);
+                    let dir = destination(clips_folder(), &game);
                     std::fs::create_dir_all(&dir)?;
                     let path = dir.join(format!("Screenshot {}.png", clips::stamp(std::time::SystemTime::now())));
                     c.sources()
@@ -998,21 +1490,30 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                         if let Ok(st) = ask(c.general().stats()).await
                             && let Ok(buffer) = ask(c.replay_buffer().status()).await.or_else(|e| if e.is::<NoAnswer>() { Err(e) } else { Ok(false) })
                         {
+                            let buffer = keep_off(c, buffer, want_buffer).await;
                             send(Event::State { connected: true, buffer });
                             if buffer || !want_buffer {
                                 rescue.worked();
+                            }
+                            check_recording(c, false, &send).await;
+                            // It didn't work when they changed (said then).
+                            if follow_pending(&mut devices_moved, async |moves| follow_devices(c, cfg, moves).await).await.unwrap_or(false) {
+                                send(Event::DevicesFollowed);
                             }
                             // Skipped frames in this run (these settings): suggest a lighter Encoder
                             // effort, once per effort per session.
                             let effort = cfg.encoder_effort.min(2);
                             let mut skipped = None;
+                            // One started since has nothing from before the sleep.
+                            woke = woke.take().filter(|w| last_launch <= w.at);
+                            let frames = awake.count(Frames {
+                                rendered: st.render_total_frames.into(),
+                                render_lagged: st.render_skipped_frames.into(),
+                                encoded: st.output_total_frames.into(),
+                                encode_skipped: st.output_skipped_frames.into(),
+                            }, woke.is_some() || sleep::waking());
                             with_session(|s| {
-                                s.live = Frames {
-                                    rendered: st.render_total_frames.into(),
-                                    render_lagged: st.render_skipped_frames.into(),
-                                    encoded: st.output_total_frames.into(),
-                                    encode_skipped: st.output_skipped_frames.into(),
-                                };
+                                s.live = frames;
                                 if s.live.encoder_struggling() && s.skip_warned & 1 << effort == 0 {
                                     s.skip_warned |= 1 << effort;
                                     skipped = Some(s.live.encode_skipped);
@@ -1034,6 +1535,64 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                                 last_checkin = Instant::now();
                                 with_session(|s| log::write(&format!("Hourly check: {}", summary(s))));
                             }
+                            // The PC slept: instant replay starts over, and the recorder stays unless
+                            // that doesn't work. A full recording goes on either way.
+                            if let Some(w) = &mut woke {
+                                let saving = saving.flow.as_ref().is_some_and(Save::is_active);
+                                match wake_step(want_buffer, buffer, saving, w.heard.elapsed(), w.tries) {
+                                    WakeStep::Done => woke = None,
+                                    WakeStep::Wait => return Ok(None),
+                                    WakeStep::StartOver => {
+                                        w.tries += 1;
+                                        let replay = c.replay_buffer();
+                                        let done = start_over(
+                                            async || ask(replay.stop()).await,
+                                            async || {
+                                                let on = ask(replay.status()).await?;
+                                                if !on {
+                                                    buffer_set(false);
+                                                }
+                                                Ok(on)
+                                            },
+                                            async || ask(replay.start()).await,
+                                        );
+                                        match done.await {
+                                            Ok(true) => {
+                                                buffer_set(true);
+                                                (woke, connected_at) = (None, Instant::now());
+                                                connected_log = recorder::log_mark();
+                                                return Ok(Some("Instant replay is on. It started over, as the PC was asleep.".into()));
+                                            }
+                                            Ok(false) => log::write("Instant replay is still stopping after the PC woke; trying again."),
+                                            Err(e) if e.is::<NoAnswer>() => return Err(e),
+                                            Err(e) => log::write(&format!("Couldn't start instant replay over after the PC woke: {e:#}")),
+                                        }
+                                        return Ok(None);
+                                    }
+                                    WakeStep::Restart => {
+                                        woke = None;
+                                        if ask(c.recording().status()).await.is_ok_and(|s| s.active) {
+                                            log::write("Instant replay couldn't start over after the PC woke, and a full recording is running, so the recorder isn't restarted.");
+                                            return Ok(None);
+                                        }
+                                        // The app is closing, and the recorder with it.
+                                        if QUITTING.load(Ordering::Relaxed) {
+                                            return Ok(None);
+                                        }
+                                        let now = Instant::now();
+                                        rescue.restarted(now);
+                                        with_session(|s| {
+                                            s.restarts += 1;
+                                            recorder_restarted(s);
+                                        });
+                                        last_launch = now;
+                                        rec_lost(None, &send);
+                                        recorder::restart(cfg)?;
+                                        (last_launch, unreachable_since) = (Instant::now(), None);
+                                        return Ok(Some("Instant replay couldn't start over after the PC woke. Restarting the recorder...".into()));
+                                    }
+                                }
+                            }
                             // Watchdog: replay should be on but isn't (it never started, or stopped
                             // by itself). Turn it back on, up to 3 times 20 s apart, and say so; then
                             // restart the recorder (spaced out by `rescue`) and start over.
@@ -1042,6 +1601,9 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                                     toast::show(toast::Kind::Info, "Instant replay is back on", "Clips are being kept again".into());
                                 }
                                 (revive_tries, told_stopped, reported_stuck, seen_on) = (0, false, false, true);
+                                // However it came on (a request that timed out, a recorder that
+                                // restarted after it was turned on), unless one is open.
+                                begin_session();
                             } else if want_buffer && connected_at.elapsed() > Duration::from_secs(10) {
                                 let step = revive_step(revive_tries, revived_at.elapsed(), rescue.due(Instant::now()) && !QUITTING.load(Ordering::Relaxed));
                                 // A restart would end a full recording: it waits until that's stopped.
@@ -1067,6 +1629,7 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                                         recorder_restarted(s);
                                     });
                                     last_launch = now;
+                                    rec_lost(None, &send);
                                     recorder::restart(cfg)?;
                                     (last_launch, unreachable_since) = (Instant::now(), None);
                                     return Ok(Some(msg));
@@ -1080,7 +1643,11 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                                     revived_at = Instant::now();
                                     log::write(&format!("Instant replay is off but should be on; turning it back on (try {revive_tries} of 3)."));
                                     match ask(c.replay_buffer().start()).await {
-                                        Ok(()) => buffer_set(true),
+                                        Ok(()) => {
+                                            buffer_set(true);
+                                            // Turning it off by hand or by auto-pause ended the last one.
+                                            begin_session();
+                                        }
                                         Err(e) => log::write(&format!("Couldn't turn instant replay back on: {e}")),
                                     }
                                 } else if revive_tries >= 3 && !reported_stuck {
@@ -1118,12 +1685,8 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                     };
                     let now = Instant::now();
                     match reached.await {
-                        Ok((c, mut buffer)) => {
-                            // The recorder always starts with instant replay on; it stays off if it was.
-                            if buffer && !want_buffer && ask(c.replay_buffer().stop()).await.is_ok() {
-                                buffer_set(false);
-                                buffer = false;
-                            }
+                        Ok((c, buffer)) => {
+                            let buffer = keep_off(&c, buffer, want_buffer).await;
                             // A restarted recorder starts with the mic muted already (its scene says
                             // so); muted again here in case that didn't take.
                             if MIC_MUTED.load(Ordering::Relaxed)
@@ -1131,7 +1694,15 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                             {
                                 log::write(&format!("Couldn't mute the mic again on the restarted recorder: {e:#}"));
                             }
+                            match follow_pending(&mut devices_moved, async |moves| follow_devices(&c, cfg, moves).await).await {
+                                Ok(true) => send(Event::DevicesFollowed),
+                                Ok(false) => {}
+                                Err(e) => log::write(&format!("The recorder couldn't follow the sound devices yet; trying again: {e:#}")),
+                            }
                             send(Event::State { connected: true, buffer });
+                            // The app took a recorder out of reach for one that isn't recording.
+                            check_recording(&c, true, &send).await;
+                            send(Event::Recording(rec_now() == Rec::On));
                             client = Some(c);
                             // A new recorder run: instant replay failing to start again is news again.
                             (connected_at, revive_tries, reported_stuck, unreachable_since, look) = (Instant::now(), 0, false, None, Backoff::new());
@@ -1161,6 +1732,7 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                                         told_stopped = true;
                                         toast::show(toast::Kind::Warning, "Instant replay stopped", "The recorder closed. Restarting it".into());
                                     }
+                                    rec_lost(Some("The recorder closed"), &send);
                                     // Set first: a restart that fails waits 20 s before the next try.
                                     (last_launch, unreachable_since) = (Instant::now(), None);
                                     recorder::restart(cfg)?;
@@ -1178,6 +1750,7 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
                                         told_stopped = true;
                                         toast::show(toast::Kind::Warning, "Instant replay stopped", "The recorder stopped answering. Restarting it".into());
                                     }
+                                    rec_lost(Some("The recorder stopped answering"), &send);
                                     log::write(&format!("The recorder is running but hasn't answered for {} s; closing it and starting it again.", now.saturating_duration_since(since).as_secs()));
                                     last_launch = Instant::now();
                                     recorder::restart(cfg)?;
@@ -1206,6 +1779,21 @@ pub fn run(cmds: Receiver<Cmd>, events: Sender<Event>, repaint: Repaint) {
             send(Event::State { connected: false, buffer: false });
         }
         report(result);
+        if client.is_some() {
+            down_since = None;
+        } else if starts || down_since.is_none() {
+            down_since = Some(Instant::now());
+        }
+        if cfg.is_some() {
+            remind::stands(if woke.is_some() { remind::Standing::Starting } else { remind::Standing::of(&remind::Seen {
+                connected: client.is_some(),
+                down: down_since.map_or(Duration::ZERO, |d| d.elapsed()),
+                buffer: last_state.get().1,
+                want: want_buffer,
+                paused: autopause::PAUSED.load(Ordering::Relaxed),
+                gave_up: reported_stuck,
+            }) }, want_buffer);
+        }
         // The save on its way, looked at about once a second while there is one.
         if saving.due() {
             report(saving.tick(cfg.as_ref(), &events, &repaint, &send));
@@ -1230,21 +1818,8 @@ fn center_clip(path: &std::path::Path, energy: &[(f64, f64)]) {
         log::write(&format!("Didn't center a clip's sound, kept it as saved: couldn't make {} ({e})", tmp.display()));
         return;
     }
-    // rename replaces the original in one step on Windows, so there's never a moment with neither.
-    // Something can hold the new clip for a moment (antivirus, Explorer's thumbnails), so retry.
-    let swap = || {
-        let mut tries = 0;
-        loop {
-            match std::fs::rename(&tmp, path) {
-                Err(e) if tries < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                r => return r,
-            }
-        }
-    };
-    match media::center(path, &tmp, energy, MIC_MIXED.load(Ordering::Relaxed)).and_then(|fixed| if fixed { Ok(swap().map(|()| true)?) } else { Ok(false) }) {
+    let swap = || replace_checked(&tmp, path, crate::clips::flush, differs);
+    match media::center(path, &tmp, energy, MIC_MIXED.load(Ordering::Relaxed)).and_then(|fixed| if fixed { swap().map(|()| true) } else { Ok(false) }) {
         Ok(true) => log::write(&format!("Centered a clip's sound (one side was louder): {}", path.display())),
         Ok(false) => {
             let _ = std::fs::remove_file(&tmp);
@@ -1255,6 +1830,40 @@ fn center_clip(path: &std::path::Path, energy: &[(f64, f64)]) {
             }
             log::write(&format!("Couldn't center a clip's sound, kept it as saved: {e:#} ({})", path.display()));
         }
+    }
+}
+
+/// Puts `tmp` in place of the clip at `path`, once `flush` has it on the disk and `differs` finds
+/// nothing wrong with it against the clip. Otherwise the clip stays as it is.
+fn replace_checked(tmp: &std::path::Path, path: &std::path::Path, flush: impl Fn(&std::path::Path) -> std::io::Result<()>, differs: impl Fn(&std::path::Path, &std::path::Path) -> Option<String>) -> anyhow::Result<()> {
+    flush(tmp)?;
+    if let Some(why) = differs(tmp, path) {
+        anyhow::bail!("the new copy isn't right: {why}");
+    }
+    // rename replaces the original in one step on Windows, so there's never a moment with neither.
+    // Something can hold the new clip for a moment (antivirus, Explorer's thumbnails), so retry.
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(tmp, path) {
+            Err(e) if tries < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            r => return Ok(r?),
+        }
+    }
+}
+
+/// What the centered copy `tmp` lacks of the clip at `path`, if anything: it doesn't play, or its
+/// length or number of sound tracks isn't the clip's.
+pub(crate) fn differs(tmp: &std::path::Path, path: &std::path::Path) -> Option<String> {
+    if let Some(why) = unplayable(tmp) {
+        return Some(why);
+    }
+    let read = |p: &std::path::Path| Some((media::audio_tracks(p).ok()?, media::duration(p).ok()?));
+    match (read(tmp), read(path)) {
+        (Some((a, secs)), Some((b, of))) if a == b && (secs - of).abs() < 1.0 => None,
+        (new, old) => Some(format!("tracks and seconds {new:?}, not {old:?}")),
     }
 }
 
@@ -1369,11 +1978,11 @@ fn recorder_files(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// the clips folder, not handled already). One that isn't resolves no save.
 fn handle_saved(path: std::path::PathBuf, found: bool, events: &Sender<Event>, repaint: &Repaint) -> bool {
     let reported = Instant::now();
-    if !is_our_clip(&path) {
+    let Some(root) = clip_root(&path) else {
         recorder::save_done();
         log::write(&format!("Ignored a saved-clip report that isn't a video in the clips folder (or is gone): {}", path.display()));
         return false;
-    }
+    };
     let Some(press) = landing(&path, found) else { return false };
     recorder::save_done();
     if !found {
@@ -1393,7 +2002,8 @@ fn handle_saved(path: std::path::PathBuf, found: bool, events: &Sender<Event>, r
             }
             with_session(|s| s.clips += 1);
         }
-        let path = place(&path, press.as_ref().map(|p| p.game.clone()));
+        let game = blank::game_now(&root);
+        let path = place(&path, root, press.as_ref().map(|p| p.game.clone()));
         let moved = Instant::now();
         clip_saved(&path, &events, &repaint);
         log::write(&save_flow::timing_line(press.as_ref().map(|p| (p.at, p.file_seen)), reported, moved, Instant::now()));
@@ -1427,11 +2037,22 @@ fn handle_saved(path: std::path::PathBuf, found: bool, events: &Sender<Event>, r
             log::write(&format!("Saved clip problem: {problem} ({})", path.display()));
             repaint();
         }
+        if let Some(news) = blank::look(&path, game) {
+            let _ = events.send(Event::Black(match news {
+                blank::News::Black(why) => {
+                    toast::show(toast::Kind::Warning, "This clip is black", "Open Replay Vault to see why".into());
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    Some(format!("{name} has no picture, it's black. {why}"))
+                }
+                blank::News::Back => None,
+            }));
+            repaint();
+        }
     });
     true
 }
 
-/// Handles the clips in `found` the recorder has finished writing, as saved clips whose report was
+/// Handles the clips in `found` (its own: `by_our_recorder`) the recorder has finished writing, as saved clips whose report was
 /// missed (those it's still writing are reported when done, or followed by the save flow).
 /// Returns how many it handed on.
 fn handle_found(found: Vec<std::path::PathBuf>, events: &Sender<Event>, repaint: &Repaint) -> usize {
@@ -1452,7 +2073,7 @@ fn watch_saves(password: String, events: Sender<Event>, repaint: Repaint) {
     rt.block_on(async move {
         // The recorder's files when the listener last connected (`Before::at_press`): every clip
         // it saved since was reported to us, or is new on disk when we connect again.
-        let mut known: Option<save_flow::Before> = None;
+        let mut known: Option<(std::path::PathBuf, save_flow::Before)> = None;
         loop {
             if let Ok(Ok(client)) = tokio::time::timeout(CONNECT_WITHIN, Client::connect("127.0.0.1", recorder::PORT, Some(password.as_str()))).await
                 && let Ok(mut stream) = client.events().map(Box::pin) {
@@ -1461,16 +2082,19 @@ fn watch_saves(password: String, events: Sender<Event>, repaint: Repaint) {
                 // and taken once they're let go (claim keeps one reported meanwhile from being
                 // handled twice); a file named by the date alone that's still written isn't a
                 // replay to wait for. Finished ones named by the date alone are still taken, in
-                // case OBS ever leaves out "Replay" (`recorder_named`).
-                let files = recorder_seen(&clips_folder());
-                let mut writing: Vec<std::path::PathBuf> = Vec::new();
-                if let Some(known) = &known {
-                    let new = files.iter().filter(|f| !known.has(f));
-                    let (held, done): (Vec<_>, Vec<_>) = new.partition(|f| f.held);
-                    writing = held.into_iter().filter(|f| f.replay).map(|f| f.path.clone()).collect();
-                    handle_found(done.into_iter().map(|f| f.path.clone()).collect(), &events, &repaint);
-                }
-                known = Some(save_flow::Before::at_press(&files, None));
+                // case OBS ever leaves out "Replay" (`recorder_named`). Only what the recorder's
+                // own log says it wrote is taken (`by_our_recorder`).
+                let take = |done: Vec<std::path::PathBuf>| {
+                    if !done.is_empty() {
+                        handle_found(by_our_recorder(done, &recorder::replays_written()).0, &events, &repaint);
+                    }
+                };
+                let folder = clips_folder();
+                let files = recorder_seen(&folder);
+                let (held, done): (Vec<_>, Vec<_>) = new_since(known.as_ref(), &folder, &files).into_iter().partition(|f| f.held);
+                let mut writing: Vec<std::path::PathBuf> = held.into_iter().filter(|f| f.replay).map(|f| f.path).collect();
+                take(done.into_iter().map(|f| f.path).collect());
+                known = Some((folder, save_flow::Before::at_press(&files, None)));
                 let mut health = tokio::time::interval(Duration::from_secs(5));
                 loop {
                     tokio::select! {
@@ -1482,6 +2106,24 @@ fn watch_saves(password: String, events: Sender<Event>, repaint: Repaint) {
                                 obws::events::OutputState::Stopping | obws::events::OutputState::Stopped => buffer_seen(false, true),
                                 _ => {}
                             },
+                            // A full recording that started, didn't, or stopped by itself.
+                            Some(obws::events::Event::RecordStateChanged { state, .. }) => {
+                                let what = match state {
+                                    obws::events::OutputState::Starting => Some(RecSeen::Starting),
+                                    obws::events::OutputState::Started => Some(RecSeen::Started),
+                                    obws::events::OutputState::Stopped => Some(RecSeen::Stopped),
+                                    _ => None,
+                                };
+                                if let Some(what) = what {
+                                    rec_seen(what, &|e| {
+                                        if let Event::Status(s) = &e {
+                                            log::write(s);
+                                        }
+                                        let _ = events.send(e);
+                                        repaint();
+                                    });
+                                }
+                            }
                             Some(_) => {}
                             None => break,
                         },
@@ -1493,7 +2135,7 @@ fn watch_saves(password: String, events: Sender<Event>, repaint: Repaint) {
                             if !writing.is_empty() {
                                 let (done, still): (Vec<_>, Vec<_>) = std::mem::take(&mut writing).into_iter().filter(|p| p.exists()).partition(|p| !recorder::held_for_writing(p));
                                 writing = still;
-                                handle_found(done, &events, &repaint);
+                                take(done);
                             }
                         }
                     }
@@ -1601,6 +2243,73 @@ mod tests {
         assert_eq!(f.step(Some("main"), at(14)).as_deref(), Some("main"));
     }
 
+    /// After a sleep instant replay starts over only if it's on and wanted: turned off or paused it
+    /// stays so, and one that's off by itself is the watchdog's. A clip still being saved is waited
+    /// for, not for good. The recorder is restarted only when it won't stop three times.
+    #[test]
+    fn a_wake_starts_replay_over() {
+        use super::{WakeStep, wake_step};
+        let s = Duration::from_secs;
+        for on in [false, true] {
+            for tries in 0..5 {
+                assert_eq!(wake_step(false, on, false, s(1), tries), WakeStep::Done, "off or paused before the sleep");
+            }
+        }
+        assert_eq!(wake_step(true, false, false, s(1), 0), WakeStep::Done, "the watchdog's");
+        assert_eq!(wake_step(true, true, false, s(1), 0), WakeStep::StartOver);
+        assert_eq!(wake_step(true, true, true, s(29), 0), WakeStep::Wait);
+        assert_eq!(wake_step(true, true, true, s(30), 0), WakeStep::StartOver);
+        assert_eq!(wake_step(true, false, false, s(9), 1), WakeStep::StartOver, "stopped by the last try");
+        assert_eq!(wake_step(true, true, false, s(9), 3), WakeStep::Restart);
+        assert_eq!(wake_step(true, false, false, s(9), 3), WakeStep::Done, "stopped, and won't start: the watchdog's");
+    }
+
+    /// Instant replay is started again only once it has stopped, also when it had stopped already;
+    /// one that takes too long or fails to stop isn't started.
+    #[test]
+    fn starts_over_once_stopped() {
+        use obws::error::Error;
+        use obws::responses::StatusCode;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let run = |stop: Option<StatusCode>, looks: u32| {
+            let (mut left, mut started) = (looks, false);
+            let stopped = || stop.map_or(Ok(()), |code| Err(Error::Api { code, message: None }.into()));
+            let done = rt.block_on(super::start_over(
+                async || stopped(),
+                async || {
+                    left = left.saturating_sub(1);
+                    Ok(left > 0)
+                },
+                async || {
+                    started = true;
+                    Ok(())
+                },
+            ));
+            (done.ok(), started)
+        };
+        assert_eq!(run(None, 3), (Some(true), true));
+        assert_eq!(run(Some(StatusCode::OutputNotRunning), 1), (Some(true), true));
+        assert_eq!(run(None, 100), (Some(false), false));
+        assert_eq!(run(Some(StatusCode::OutputDisabled), 1), (None, false));
+    }
+
+    /// The frames OBS takes for missed while the PC slept count neither as skipped nor in the session's
+    /// report; the ones before and after do, and a restarted recorder starts from zero.
+    #[test]
+    fn a_sleep_skips_no_frames() {
+        let at = |encoded, encode_skipped| Frames { rendered: encoded, render_lagged: 0, encoded, encode_skipped };
+        let mut awake = super::Awake::default();
+        let mut count = |encoded, skipped, after_sleep| {
+            let f = awake.count(at(encoded, skipped), after_sleep);
+            (f.encoded, f.encode_skipped, f.encoder_struggling())
+        };
+        assert_eq!(count(1000, 2, false), (1000, 2, false));
+        assert_eq!(count(90_000, 80_000, true), (1000, 2, false));
+        assert_eq!(count(1_700_000, 1_600_000, true), (1000, 2, false));
+        assert_eq!(count(1_700_100, 1_600_050, false), (1100, 52, true));
+        assert_eq!(count(10, 1, false), (10, 1, false));
+    }
+
     /// Turning instant replay on when it's on (or off when it's off) counts as done; any other
     /// refusal doesn't.
     #[test]
@@ -1614,6 +2323,115 @@ mod tests {
         assert!(!super::already(false, &api(StatusCode::OutputRunning)));
         assert!(!super::already(true, &api(StatusCode::OutputDisabled)));
         assert!(!super::already(true, &Error::Disconnected));
+    }
+
+    /// Whether replay is on is known from the recorder's thread alone, with no window to pass it
+    /// on: auto-pause turns it back on by it.
+    #[test]
+    fn replay_on_without_a_window() {
+        let on = || crate::REPLAY_ON.load(super::Ordering::Relaxed);
+        super::state_seen(true, true);
+        assert!(on());
+        super::state_seen(true, false);
+        assert!(!on(), "paused");
+        super::state_seen(true, true);
+        super::state_seen(false, true);
+        assert!(!on(), "the recorder is gone");
+    }
+
+    /// A game that opens while the recorder restarts gets its replay: what was asked for is
+    /// remembered with no recorder to ask. Replay turned off by hand meanwhile stays off, also
+    /// for auto-pause.
+    #[test]
+    fn replay_asked_for_without_a_recorder_is_remembered() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let paused = || crate::autopause::PAUSED.load(super::Ordering::Relaxed);
+        let mut want = true;
+        assert!(!rt.block_on(super::set_replay(None, false, false, &mut want)).unwrap(), "not done yet");
+        assert!(!want && paused(), "auto-pause");
+        rt.block_on(super::set_replay(None, true, false, &mut want)).unwrap();
+        assert!(want && !paused(), "a game opened");
+        rt.block_on(super::set_replay(None, false, true, &mut want)).unwrap();
+        assert!(!want && !paused(), "turned off by hand");
+        rt.block_on(super::set_replay(None, false, false, &mut want)).unwrap();
+        assert!(!want && !paused(), "a pause queued behind it isn't auto-pause's");
+    }
+
+    /// The key that flips replay goes by how it runs, and while the recorder restarts by what was
+    /// last asked for, so a second press takes back the first.
+    #[test]
+    fn replay_key_without_a_recorder() {
+        use super::toggled;
+        assert!(!toggled(true, true, true));
+        assert!(toggled(true, false, true), "off though wanted: on");
+        assert!(!toggled(false, false, true), "restarting with replay on: off");
+        assert!(toggled(false, false, false));
+    }
+
+    /// A stop that OBS never answered: once it's reached again and still records, the next press
+    /// stops it, and its end is news again.
+    #[test]
+    fn a_stop_that_timed_out_is_recording_again() {
+        use super::{Rec, RecNews, RecPress, RecSeen};
+        let mut rec = Rec::Stopping;
+        rec.reached(false);
+        assert_eq!(rec, Rec::Stopping, "it stopped; the check says so");
+        rec.reached(true);
+        assert_eq!((rec, rec.press(true)), (Rec::On, RecPress::Stop));
+        assert_eq!(rec.seen(RecSeen::Stopped, Instant::now()), Some(RecNews::StoppedItself));
+        let mut asked = Rec::Asked { at: Instant::now(), begun: false };
+        asked.reached(true);
+        assert_ne!(asked, Rec::On, "its start is still to be told");
+    }
+
+    /// A full recording counts as running only once OBS says it started. One that fails to start or
+    /// stops by itself is news, and the next press starts a new one; one the app stops isn't.
+    #[test]
+    fn recording_is_what_obs_says() {
+        use super::{Rec, RecNews, RecPress, RecSeen};
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let asked = Rec::Asked { at: t0, begun: false };
+        let mut rec = asked;
+        assert_eq!(rec.press(false), RecPress::Wait, "a second press while it starts");
+        assert_eq!(rec.seen(RecSeen::Starting, at(0)), None, "asked for, not started");
+        assert_eq!(rec.seen(RecSeen::Running(false), at(5)), None, "a slow drive");
+        assert_eq!(rec.seen(RecSeen::Started, at(6)), Some(RecNews::Started));
+        assert_eq!(rec.seen(RecSeen::Running(true), at(7)), None, "told once");
+        assert_eq!(rec.press(true), RecPress::Stop);
+        // Stopped by itself, by its event or, if that was missed, the health check.
+        for what in [RecSeen::Stopped, RecSeen::Running(false)] {
+            let mut rec = rec;
+            assert_eq!(rec.seen(what, at(60)), Some(RecNews::StoppedItself));
+            assert_eq!((rec, rec.press(false)), (Rec::Off, RecPress::Start), "the next press starts");
+            assert_eq!(rec.seen(RecSeen::Stopped, at(61)), None, "told once");
+        }
+        // Stopped with the key: OBS may still say it's running for a moment.
+        let mut rec = Rec::Stopping;
+        assert_eq!(rec.seen(RecSeen::Running(true), at(60)), None);
+        assert_eq!(rec.seen(RecSeen::Stopped, at(61)), None);
+        assert_eq!(rec, Rec::Off);
+        // OBS began starting it and gave up.
+        let mut rec = Rec::Asked { at: t0, begun: true };
+        assert_eq!(rec.seen(RecSeen::Stopped, at(1)), Some(RecNews::NotStarted));
+        assert_eq!(rec.press(false), RecPress::Start);
+        // OBS refused it without a word; the last recording's late end isn't this one's.
+        let mut rec = asked;
+        assert_eq!(rec.seen(RecSeen::Stopped, at(0)), None);
+        assert_eq!(rec.seen(RecSeen::Running(false), at(2)), None);
+        assert_eq!(rec.seen(RecSeen::Running(false), at(4)), Some(RecNews::NotStarted));
+        // It started after all.
+        assert_eq!(rec.seen(RecSeen::Started, at(9)), Some(RecNews::Started));
+        // Its event was missed, seen by the health check.
+        let mut rec = asked;
+        assert_eq!(rec.seen(RecSeen::Running(true), at(2)), Some(RecNews::Started));
+    }
+
+    /// A popup has one short line: OBS's reason goes without the part of OBS it came from.
+    #[test]
+    fn obs_reason_without_its_source() {
+        assert_eq!(super::without_source("[ffmpeg muxer: 'adv_file_output'] Error writing to 'D:/a.mp4'"), "Error writing to 'D:/a.mp4'");
+        assert_eq!(super::without_source("Failed to open encoder"), "Failed to open encoder");
     }
 
     /// The recorder's own unplaced clips: OBS's real names ("Replay" and the date, in either name
@@ -1655,6 +2473,42 @@ mod tests {
                 assert_eq!(recorder_named(Path::new(&placed)), None, "{placed}");
             }
         }
+    }
+
+    /// A recorder that couldn't follow the devices is asked again with every move so far, until it
+    /// worked once.
+    #[test]
+    fn devices_are_followed_until_it_works() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let moves = vec![("in:a".to_string(), "in:b".to_string())];
+        let mut pending = Some(moves.clone());
+        let go = |pending: &mut Option<Vec<(String, String)>>, works: bool| {
+            let mut asked = None;
+            let done = rt.block_on(super::follow_pending(pending, async |m| {
+                asked = Some(m.to_vec());
+                anyhow::ensure!(works, "made up");
+                Ok(())
+            }));
+            (asked, done.ok())
+        };
+        assert_eq!(go(&mut pending, false), (Some(moves.clone()), None));
+        assert_eq!(go(&mut pending, true), (Some(moves), Some(true)), "not forgotten");
+        assert_eq!(go(&mut pending, true), (None, Some(false)));
+        // Only the default device changed.
+        assert_eq!(go(&mut Some(Vec::new()), true), (Some(Vec::new()), Some(true)));
+    }
+
+    /// One sound source that can't be asked or set leaves the others followed, and it's known.
+    #[test]
+    fn a_sound_source_that_fails_holds_up_no_other() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut done = Vec::new();
+        let failed = rt.block_on(super::each(1..=4, async |n| {
+            anyhow::ensure!(n % 2 == 0, "{n} failed");
+            done.push(n);
+            Ok(())
+        }));
+        assert_eq!((done, failed.unwrap_err().to_string()), (vec![2, 4], "1 failed".into()));
     }
 
     /// A save is refused, and the user told why, while the recorder isn't connected or instant
@@ -1702,6 +2556,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// After a change of clips folder, the videos already in the new one are left alone, however
+    /// much they look like the recorder's: only what its log says it wrote is taken, there and in
+    /// the old folder. The same for another OBS saving into the clips folder.
+    #[test]
+    fn only_the_recorders_own_files_are_taken() {
+        let dir = std::env::temp_dir().join(format!("rv-own-files-{}", crate::config::random_hex()));
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        for d in [&old, &new] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let file = |p: std::path::PathBuf| {
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        file(old.join("Replay 2026-11-06 18-00-00.mp4"));
+        let known = (old.clone(), crate::save_flow::Before::at_press(&super::recorder_seen(&old), None));
+        let late = file(old.join("Replay 2026-11-06 18-42-33.mp4"));
+        for n in ["2024-11-06 18-42-33.mp4", "Replay 2024-11-06 18-42-33.mp4", "11-06-2024 06-42-33 PM.mkv"] {
+            file(new.join(n));
+        }
+        let first = file(new.join("Replay 2026-11-06 18-43-00.mp4"));
+        let mut written = crate::recorder::ReplaysWritten::default();
+        for p in [&late, &first] {
+            written.add(&format!("18:42:36.001: [ffmpeg muxer: 'adv_replay_buffer'] Wrote replay buffer to '{}'\n", p.display().to_string().replace('\\', "/")));
+        }
+        let taken = |known: Option<&_>, folder: &std::path::Path| {
+            let found = super::new_since(known, folder, &super::recorder_seen(folder)).into_iter().map(|f| f.path).collect();
+            super::by_our_recorder(found, &written).0
+        };
+        assert_eq!(taken(Some(&known), &new), [late, first.clone()]);
+        // The same folder as last time, with another OBS saving into it meanwhile.
+        let known = (new.clone(), crate::save_flow::Before::at_press(&super::recorder_seen(&new), None));
+        file(new.join("Replay 2026-11-06 18-50-00.mp4"));
+        assert!(taken(Some(&known), &new).is_empty());
+        assert!(taken(None, &new).is_empty(), "the first look only learns what's there");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A save followed to a file that isn't the recorder's own waits for the real one for a while,
+    /// then fails, as unfinished only when that file doesn't play.
+    #[test]
+    fn a_save_never_takes_another_programs_file() {
+        use super::not_written;
+        use crate::save_flow::Failure;
+        let s = Duration::from_secs;
+        assert_eq!(not_written(true, s(60), || true), None);
+        assert_eq!(not_written(false, s(4), || true), None);
+        assert_eq!(not_written(false, s(11), || false), Some(Failure::NoFile));
+        assert_eq!(not_written(false, s(11), || true), Some(Failure::Unfinished));
+    }
+
+    /// A clip that lands in the folder clips went to before a change is still the app's, and stays
+    /// in that folder; the save that waits for it looks there. Any other folder's video isn't.
+    #[test]
+    fn a_clip_on_its_way_to_the_old_folder_is_followed() {
+        let dir = std::env::temp_dir().join(format!("rv-old-folder-{}", crate::config::random_hex()));
+        let (old, new, other) = (dir.join("old"), dir.join("new"), dir.join("other"));
+        for d in [&old, &new, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        super::set_clips_folder(&old.display().to_string());
+        let mut saving = super::Saving::default();
+        assert!(saving.begin(Instant::now(), 0, "VALORANT".into(), &|_| {}) == super::Begun::New);
+        super::set_clips_folder(&new.display().to_string());
+        assert_eq!(super::clips_folder(), new);
+        let clip = |d: &std::path::Path| {
+            let p = d.join("Replay 2026-11-06 18-42-33.mp4");
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let late = clip(&old);
+        assert_eq!(super::clip_root(&late), Some(old.clone()));
+        let files = super::save_files(saving.flow.as_ref().unwrap(), &saving.folder);
+        assert_eq!(files.iter().map(|f| &f.path).collect::<Vec<_>>(), [&late], "the save sees its file");
+        let placed = super::place(&late, old.clone(), Some("VALORANT".into()));
+        assert!(placed.starts_with(&old) && placed.exists() && !late.exists(), "{}", placed.display());
+        assert_eq!(super::clip_root(&clip(&new)), Some(new.clone()));
+        assert_eq!(super::clip_root(&clip(&other)), None);
+        super::SAVES.lock().unwrap().press = None;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A clip both reported and found in the folder is handled once.
     #[test]
     fn saved_clip_handled_once() {
@@ -1720,7 +2656,7 @@ mod tests {
         assert!(!f(100, 29).encoder_struggling());
     }
 
-    /// Real clips pass the saved-clip check (read only); an empty file and a missing one don't.
+    /// A clip passes the saved-clip check; an empty file and a missing one don't.
     #[test]
     fn saved_clip_check() {
         let dir = std::env::temp_dir().join("rv-check-clip");
@@ -1732,14 +2668,29 @@ mod tests {
         let junk = dir.join("junk.mp4");
         std::fs::write(&junk, b"not a video").unwrap();
         assert!(super::check_clip(&junk, 1, None).is_some());
+        let clip = dir.join("clip.mp4");
+        crate::media::tests::synth_clip(&clip, 2, [60, 120, 200]);
+        let energy = crate::media::channel_energy(&clip).unwrap();
+        assert_eq!(super::check_clip(&clip, 1, Some(&energy)), None);
+        assert!(super::check_clip(&clip, 2, None).is_some(), "a track is missing");
         let _ = std::fs::remove_dir_all(&dir);
-        let folder = crate::config::Config::load().folder;
-        for c in crate::clips::list(&folder, 5) {
-            let energy = crate::media::channel_energy(&c.path).ok();
-            let got = super::check_clip(&c.path, 1, energy.as_deref());
-            assert!(got.is_none() || got.as_deref().is_some_and(|p| p.contains("no sound")), "{}: {got:?}", c.path.display());
-            println!("{}: {got:?}", c.path.display());
-        }
+    }
+
+    /// A centered copy takes the clip's place only once it's flushed to the disk and found right.
+    #[test]
+    fn a_centered_copy_is_flushed_and_checked_first() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-centering-flush-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (clip, tmp) = (dir.join("a.mp4"), dir.join("a.rv-centering.mp4"));
+        std::fs::write(&clip, b"clip").unwrap();
+        std::fs::write(&tmp, b"centered").unwrap();
+        let no_flush = |_: &std::path::Path| Err(std::io::Error::from_raw_os_error(112));
+        assert!(super::replace_checked(&tmp, &clip, no_flush, |_, _| None).is_err());
+        assert!(super::replace_checked(&tmp, &clip, crate::clips::flush, super::differs).is_err(), "it doesn't play");
+        assert_eq!(std::fs::read(&clip).unwrap(), b"clip");
+        super::replace_checked(&tmp, &clip, crate::clips::flush, |_, _| None).unwrap();
+        assert_eq!(std::fs::read(&clip).unwrap(), b"centered");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Centering never writes over or removes a file already at its hidden name (one named the

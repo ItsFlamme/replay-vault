@@ -3,7 +3,7 @@
 use crate::*;
 
 /// Accent colors: name, main, light (text and marks), dim (pressed fills). Each main takes white
-/// text at 4.5:1 or better and stands out 3:1 from the pages in both modes.
+/// text at 4.5:1 or better, and it or its rim (`accent_edge`) stands out 3:1 from the pages in both modes.
 pub(crate) const ACCENTS: [(&str, Color32, Color32, Color32); 6] = [
     ("Purple", Color32::from_rgb(132, 72, 240), Color32::from_rgb(178, 136, 255), Color32::from_rgb(64, 38, 112)),
     ("Blue", Color32::from_rgb(48, 110, 226), Color32::from_rgb(124, 172, 255), Color32::from_rgb(28, 58, 112)),
@@ -82,11 +82,13 @@ pub(crate) fn effects() -> bool {
     look().effects && EFFECTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A typeface by role: body text, its bold, the VCR on-screen display, or the tape marker.
+/// A typeface by role: body text, its semibold (headings, names, buttons), its bold (the app's name
+/// and page titles), the VCR on-screen display, or the tape marker.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Face {
     Body,
     Strong,
+    Bold,
     Osd,
     Marker,
 }
@@ -96,6 +98,7 @@ impl Face {
         match self {
             Face::Body => egui::FontFamily::Proportional,
             Face::Strong => egui::FontFamily::Name("strong".into()),
+            Face::Bold => egui::FontFamily::Name("bold".into()),
             Face::Osd => egui::FontFamily::Name("osd".into()),
             Face::Marker => egui::FontFamily::Name("marker".into()),
         }
@@ -191,29 +194,50 @@ pub(crate) struct ClipCard {
     pub(crate) details: (Face, f32),
 }
 
-/// The status box at the bottom of the sidebar: a card, or the VCR's display (its own fill, the
-/// switch's label saying REPLAY ON or OFF in the display's green, the lines in capitals). Its
-/// corners.
-#[derive(Clone, Copy)]
-pub(crate) struct StatusBox {
-    pub(crate) display: bool,
-    pub(crate) radius: u8,
+/// Which typefaces `Face::Body`, `Strong` and `Bold` are: the site's Atkinson Hyperlegible, or
+/// Windows' own Segoe UI.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Fonts {
+    Site,
+    Windows,
 }
 
-/// The sidebar's page links: quiet list rows, or tapes on a shelf.
+/// The logo beside the app's name: the site's painted play button, or the app's own picture.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum NavStyle {
-    Row,
-    Tape,
+pub(crate) enum Logo {
+    Play,
+    Picture,
 }
 
-/// How the page links are drawn, and their spacing: the usual one, and a tighter one for a window
-/// too short for it (see `App::sidebar`).
+/// An on/off switch: its size, its knob's radius, and what the track is while off (raised with an
+/// outline, or filled with the outline's color).
 #[derive(Clone, Copy)]
-pub(crate) struct Nav {
-    pub(crate) style: NavStyle,
+pub(crate) struct Switch {
+    pub(crate) size: egui::Vec2,
+    pub(crate) knob: f32,
+    pub(crate) filled: bool,
+}
+
+/// Where the page links and the recorder's controls are: a shelf of tapes down the left with the
+/// status box under it, or a bar across the top with a list on the left that can be closed (see
+/// `ui::top_bar`).
+pub(crate) enum Shell {
+    Shelf(Shelf),
+    TopBar,
+}
+
+/// The shelf's type and spacing.
+pub(crate) struct Shelf {
+    /// The usual spacing, and a tighter one for a window too short for it (see `App::sidebar`).
     pub(crate) normal: NavSpacing,
     pub(crate) compact: NavSpacing,
+    /// The status box's line ("REC, LAST 5:00", or why it isn't recording): its face and size.
+    pub(crate) status: (Face, f32),
+    pub(crate) status_radius: u8,
+    /// The game rows under Clips: their face and size.
+    pub(crate) row: (Face, f32),
+    /// The small links (Help, What's new, Feedback): face, size, capitals.
+    pub(crate) links: (Face, f32, bool),
 }
 
 /// The space above and under the app's name, a page link's height, the gap between links (None:
@@ -224,6 +248,16 @@ pub(crate) struct NavSpacing {
     pub(crate) height: f32,
     pub(crate) gap: Option<f32>,
     pub(crate) after_clips: f32,
+}
+
+/// How the Clips page and an open clip are laid out: framed cards with their buttons under chips to
+/// filter with, and the trim tools under the video; or a gallery led by the newest clip (see
+/// `pages::gallery`), and the trim tools beside the video (see `pages::viewer`). The settings go
+/// along: cards, or groups of rows (see `ui::groups`).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Pages {
+    Cards,
+    Gallery,
 }
 
 /// A sidebar section heading: its indent, type and size, and whether it's in capitals.
@@ -245,6 +279,11 @@ pub(crate) enum Background {
 /// Everything a theme changes besides its colors, in one place: widgets and pages read these and
 /// never ask which theme is on. A new theme is one more of these.
 pub(crate) struct Look {
+    pub(crate) shell: Shell,
+    pub(crate) pages: Pages,
+    pub(crate) fonts: Fonts,
+    pub(crate) logo: Logo,
+    pub(crate) switch: Switch,
     /// The palettes for dark and light mode.
     pub(crate) dark: &'static Palette,
     pub(crate) light: &'static Palette,
@@ -257,26 +296,19 @@ pub(crate) struct Look {
     pub(crate) heading: Face,
     pub(crate) card_title: f32,
     pub(crate) side_heading: SideHeading,
-    /// The status box's line ("Keeping the last 5:00", or why it isn't recording): its face and size.
-    pub(crate) status: (Face, f32),
-    /// The game rows under Clips in the sidebar: their face and size.
-    pub(crate) side_row: (Face, f32),
-    pub(crate) nav: Nav,
     pub(crate) button: Button,
     pub(crate) chip: Chip,
     pub(crate) keycap: Keycap,
     /// Text on keys; None keeps the body text.
     pub(crate) key_text: Option<KeyText>,
     pub(crate) labels: Labels,
-    /// The corners of cards (settings cards, clip cards) and dialogs.
+    /// The corners of cards (settings cards, clip cards) and dialogs, and of menus.
     pub(crate) card_radius: u8,
+    pub(crate) menu_radius: u8,
     pub(crate) clip: ClipCard,
     /// Colors handed to games (see `tape_color`), for their cards, chip and sidebar row; none
     /// leaves games without one.
     pub(crate) tape_colors: &'static [Color32],
-    /// The sidebar's small links (Help, What's new, Feedback): face, size, capitals.
-    pub(crate) side_links: (Face, f32, bool),
-    pub(crate) status_box: StatusBox,
     /// The player's VCR readout: PLAY or PAUSE, fading after a moment, and a counter.
     pub(crate) player_osd: bool,
     /// The Clip saved popup reads like the VCR's display.
@@ -286,33 +318,31 @@ pub(crate) struct Look {
     pub(crate) effects: bool,
 }
 
-/// Minimalist: plain graphite, quiet rows and flat keycaps, bold kept for titles.
+/// Minimalist: warm graphite in Windows' own typeface, the recorder in a bar across the top, quiet
+/// rows and flat keycaps.
 pub(crate) const MINIMALIST: Look = Look {
+    shell: Shell::TopBar,
+    pages: Pages::Gallery,
+    fonts: Fonts::Windows,
+    logo: Logo::Picture,
+    switch: Switch { size: egui::vec2(34.0, 20.0), knob: 7.0, filled: true },
     dark: &GRAPHITE,
     light: &GRAPHITE_LIGHT,
-    title: Type { face: Face::Strong, scale: 0.72 },
+    title: Type { face: Face::Bold, scale: 0.74 },
     title_fringe: false,
     readout: Type { face: Face::Strong, scale: 0.72 },
-    heading: Face::Body,
-    card_title: 16.0,
-    side_heading: SideHeading { indent: 12.0, face: Face::Body, size: 12.0, caps: false },
-    status: (Face::Body, 13.0),
-    side_row: (Face::Body, 12.5),
-    nav: Nav {
-        style: NavStyle::Row,
-        normal: NavSpacing { brand: 22.0, height: 36.0, gap: Some(2.0), after_clips: 18.0 },
-        compact: NavSpacing { brand: 12.0, height: 32.0, gap: Some(2.0), after_clips: 8.0 },
-    },
+    heading: Face::Strong,
+    card_title: 17.0,
+    side_heading: SideHeading { indent: 10.0, face: Face::Strong, size: 12.0, caps: false },
     button: Button::Flat,
     chip: Chip::Ring,
     keycap: Keycap { fill: KeyFill::Raised, radius: R_KEY, depth: 2.0, framed: false, face: Face::Strong, size: 13.0, caps: false },
     key_text: None,
     labels: Labels::Plain,
-    card_radius: R_CARD,
-    clip: ClipCard { osd: false, lip: 0.0, stripe: 0.0, title: (Face::Body, 14.0, false), details: (Face::Body, 12.0) },
+    card_radius: 16,
+    menu_radius: 12,
+    clip: ClipCard { osd: false, lip: 0.0, stripe: 0.0, title: (Face::Strong, 14.0, false), details: (Face::Body, 12.0) },
     tape_colors: &[],
-    side_links: (Face::Body, 12.0, false),
-    status_box: StatusBox { display: false, radius: R_CARD },
     player_osd: false,
     vcr_popup: false,
     background: Background::Plain,
@@ -321,6 +351,18 @@ pub(crate) const MINIMALIST: Look = Look {
 
 /// Retro: the site's tape shelf, VCR titles and readouts, chunky accent buttons and keys.
 pub(crate) const RETRO_LOOK: Look = Look {
+    shell: Shell::Shelf(Shelf {
+        normal: NavSpacing { brand: 22.0, height: 40.0, gap: None, after_clips: 14.0 },
+        compact: NavSpacing { brand: 12.0, height: 34.0, gap: Some(0.0), after_clips: 6.0 },
+        status: (Face::Osd, 17.0),
+        status_radius: 4,
+        row: (Face::Osd, 17.0),
+        links: (Face::Osd, 16.0, true),
+    }),
+    pages: Pages::Cards,
+    fonts: Fonts::Site,
+    logo: Logo::Play,
+    switch: Switch { size: egui::vec2(40.0, 22.0), knob: 8.0, filled: false },
     dark: &DARK,
     light: &LIGHT_PALETTE,
     title: Type { face: Face::Osd, scale: 1.0 },
@@ -329,23 +371,15 @@ pub(crate) const RETRO_LOOK: Look = Look {
     heading: Face::Strong,
     card_title: 15.0,
     side_heading: SideHeading { indent: 4.0, face: Face::Osd, size: 17.0, caps: true },
-    status: (Face::Osd, 17.0),
-    side_row: (Face::Osd, 17.0),
-    nav: Nav {
-        style: NavStyle::Tape,
-        normal: NavSpacing { brand: 22.0, height: 40.0, gap: None, after_clips: 14.0 },
-        compact: NavSpacing { brand: 12.0, height: 34.0, gap: Some(0.0), after_clips: 6.0 },
-    },
     button: Button::Chunky { lip: 3.0, radius: 4 },
     chip: Chip::Key { lip: 2.0, radius: 3 },
     keycap: Keycap { fill: KeyFill::Remote, radius: 3, depth: 3.0, framed: false, face: Face::Osd, size: 17.0, caps: true },
     key_text: Some(KeyText { face: Face::Osd, size: 17.0, caps: true, spacing: 0.7 }),
     labels: Labels::Tape,
     card_radius: 4,
+    menu_radius: 6,
     clip: ClipCard { osd: true, lip: 3.0, stripe: 3.0, title: (Face::Osd, 21.0, true), details: (Face::Osd, 17.0) },
     tape_colors: &TAPES,
-    side_links: (Face::Osd, 16.0, true),
-    status_box: StatusBox { display: true, radius: 4 },
     player_osd: true,
     vcr_popup: true,
     background: Background::Room,
@@ -415,6 +449,30 @@ pub(crate) fn accent_text(main: Color32, light: Color32, p: &Palette) -> Color32
     reach(from, to, &[p.sidebar, p.bg, p.card, p.raised], 4.5)
 }
 
+/// The line around things filled with the accent, and focus and picked rings: the accent itself
+/// where it stands out 3:1 from the pages, otherwise its text color, which always does.
+pub(crate) fn accent_edge() -> Color32 {
+    let (main, light, _) = accent_of();
+    edge_of(main, light, pal())
+}
+
+/// `accent_edge` in palette `p`, from the accent's `main` and `light`.
+pub(crate) fn edge_of(main: Color32, light: Color32, p: &Palette) -> Color32 {
+    if [p.sidebar, p.bg, p.card].iter().all(|&s| contrast(main, s) >= 3.0) { main } else { accent_text(main, light, p) }
+}
+
+/// The surface of the picked row in a list, and the text on it: a wash of the accent.
+pub(crate) fn picked_row() -> (Color32, Color32) {
+    let (main, light, _) = accent_of();
+    picked_row_of(main, light, pal())
+}
+
+/// `picked_row` in palette `p`, from the accent's `main` and `light`.
+pub(crate) fn picked_row_of(main: Color32, light: Color32, p: &Palette) -> (Color32, Color32) {
+    let wash = if p.light { Color32::WHITE } else { p.card }.lerp_to_gamma(main, 0.16);
+    (wash, reach(accent_text(main, light, p), if p.light { Color32::BLACK } else { Color32::WHITE }, &[wash], 4.5))
+}
+
 /// WCAG relative luminance, 0 (black) to 1 (white).
 pub(crate) fn luminance(c: Color32) -> f32 {
     let lin = |v: u8| {
@@ -456,7 +514,7 @@ pub(crate) fn reach(c: Color32, to: Color32, with: &[Color32], need: f32) -> Col
 /// An accent made readable in palette `p`: the nearest color to `c` (mixed toward black or white
 /// in 2.5% steps) that stands out 3:1 from the sidebar, page and cards and takes white or the dark
 /// ink at 4.5:1. Too light a color comes out darker in light mode, too dark one lighter in dark
-/// mode. The presets come back unchanged.
+/// mode.
 pub(crate) fn fit_accent(c: Color32, p: &Palette) -> Color32 {
     let ok = |x: Color32| [p.sidebar, p.bg, p.card].iter().all(|&s| contrast(x, s) >= 3.0) && contrast(ink_on(x), x) >= 4.5;
     // Black and white end it, and one of them always passes: white on dark pages, black on light.
@@ -571,51 +629,51 @@ pub(crate) const LIGHT_PALETTE: Palette = Palette {
     display: Color32::from_rgb(255, 255, 255),
 };
 
-/// Minimalist's dark palette: plain graphite, so the clips carry the color and the accent marks
-/// only what matters.
+/// Minimalist's dark palette: warm graphite, so the clips carry the color and the accent marks only
+/// what matters. Bars, lists and cards share one panel color on a darker page.
 pub(crate) const GRAPHITE: Palette = Palette {
     light: false,
-    sidebar: Color32::from_rgb(15, 15, 16),
-    bg: Color32::from_rgb(20, 20, 21),
-    card: Color32::from_rgb(28, 28, 30),
-    raised: Color32::from_rgb(38, 38, 41),
-    border: Color32::from_rgb(44, 44, 47),
-    muted: Color32::from_rgb(161, 161, 166),
-    text: Color32::from_rgb(237, 237, 237),
-    hovered: Color32::from_rgb(48, 48, 52),
-    open: Color32::from_rgb(44, 44, 47),
-    field: Color32::from_rgb(15, 15, 16),
-    edge: Color32::from_rgb(12, 12, 13),
+    sidebar: Color32::from_rgb(37, 37, 35),
+    bg: Color32::from_rgb(25, 25, 24),
+    card: Color32::from_rgb(37, 37, 35),
+    raised: Color32::from_rgb(56, 55, 52),
+    border: Color32::from_rgb(57, 57, 55),
+    muted: Color32::from_rgb(194, 190, 184),
+    text: Color32::from_rgb(246, 247, 250),
+    hovered: Color32::from_rgb(70, 69, 65),
+    open: Color32::from_rgb(63, 62, 59),
+    field: Color32::from_rgb(25, 25, 24),
+    edge: Color32::from_rgb(16, 16, 15),
     amber: Color32::from_rgb(230, 170, 40),
     phosphor: Color32::from_rgb(95, 227, 208),
-    red: Color32::from_rgb(255, 110, 100),
-    outline: Color32::from_rgb(112, 112, 118),
-    lip: Color32::from_rgb(12, 12, 13),
-    key: Color32::from_rgb(38, 38, 41),
-    display: Color32::from_rgb(28, 28, 30),
+    red: Color32::from_rgb(255, 120, 110),
+    outline: Color32::from_rgb(133, 142, 155),
+    lip: Color32::from_rgb(16, 16, 15),
+    key: Color32::from_rgb(56, 55, 52),
+    display: Color32::from_rgb(37, 37, 35),
 };
 
-/// Minimalist's light palette: the same graphite in daylight.
+/// Minimalist's light palette: the same in daylight, warm paper with a darker panel.
 pub(crate) const GRAPHITE_LIGHT: Palette = Palette {
     light: true,
-    sidebar: Color32::from_rgb(244, 244, 245),
-    bg: Color32::from_rgb(250, 250, 250),
-    card: Color32::from_rgb(255, 255, 255),
-    raised: Color32::from_rgb(242, 242, 243),
-    border: Color32::from_rgb(229, 229, 231),
-    muted: Color32::from_rgb(82, 82, 82),
-    text: Color32::from_rgb(23, 23, 23),
-    hovered: Color32::from_rgb(232, 232, 234),
-    open: Color32::from_rgb(236, 236, 238),
-    field: Color32::from_rgb(255, 255, 255),
-    edge: Color32::from_rgb(212, 212, 216),
-    amber: Color32::from_rgb(140, 85, 0),
-    phosphor: Color32::from_rgb(0, 110, 96),
-    red: Color32::from_rgb(185, 35, 35),
-    outline: Color32::from_rgb(138, 138, 143),
-    lip: Color32::from_rgb(212, 212, 216),
-    key: Color32::from_rgb(242, 242, 243),
-    display: Color32::from_rgb(255, 255, 255),
+    sidebar: Color32::from_rgb(239, 237, 233),
+    bg: Color32::from_rgb(250, 249, 246),
+    card: Color32::from_rgb(239, 237, 233),
+    raised: Color32::from_rgb(227, 224, 218),
+    border: Color32::from_rgb(215, 212, 208),
+    muted: Color32::from_rgb(98, 92, 84),
+    text: Color32::from_rgb(22, 26, 33),
+    hovered: Color32::from_rgb(214, 210, 203),
+    open: Color32::from_rgb(219, 216, 209),
+    field: Color32::from_rgb(250, 249, 246),
+    edge: Color32::from_rgb(200, 196, 188),
+    amber: Color32::from_rgb(132, 80, 0),
+    phosphor: Color32::from_rgb(0, 104, 90),
+    red: Color32::from_rgb(178, 32, 32),
+    outline: Color32::from_rgb(104, 113, 126),
+    lip: Color32::from_rgb(200, 196, 188),
+    key: Color32::from_rgb(227, 224, 218),
+    display: Color32::from_rgb(239, 237, 233),
 };
 
 /// The component scale: two corner radii (controls: buttons, keys, chips, fields, pills; and
@@ -652,14 +710,15 @@ pub(crate) const PHOSPHOR: Color32 = Color32::from_rgb(95, 227, 208);
 /// text uses `pal().red`.
 pub(crate) const RED: Color32 = Color32::from_rgb(200, 50, 45);
 
-/// The app's fonts, then its colors and spacing.
+/// The app's fonts, colors and spacing.
 pub(crate) fn apply_theme(ctx: &egui::Context) {
-    use_windows_fonts(ctx);
     set_visuals(ctx);
 }
 
-/// The colours and spacing, in the current accent, mode and theme.
+/// The colours and spacing, in the current accent, mode and theme, and the theme's fonts if they
+/// aren't the ones in use.
 pub(crate) fn set_visuals(ctx: &egui::Context) {
+    use_windows_fonts(ctx);
     let p = pal();
     let mut v = if p.light { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.panel_fill = p.bg;
@@ -671,6 +730,7 @@ pub(crate) fn set_visuals(ctx: &egui::Context) {
     v.selection.stroke = egui::Stroke::new(1.0, on_accent());
     v.hyperlink_color = accent_light();
     v.slider_trailing_fill = true;
+    v.menu_corner_radius = egui::CornerRadius::same(look().menu_radius);
     // Buttons share the hotkey keycaps' corners (Minimalist buttons are keycaps).
     let radius = egui::CornerRadius::same(R_SMALL);
     let w = &mut v.widgets;
@@ -685,7 +745,7 @@ pub(crate) fn set_visuals(ctx: &egui::Context) {
         state.bg_stroke = egui::Stroke::new(1.0, p.outline);
         state.fg_stroke = egui::Stroke::new(1.0, p.text);
     }
-    w.hovered.bg_stroke = egui::Stroke::new(1.0, accent());
+    w.hovered.bg_stroke = egui::Stroke::new(1.0, accent_edge());
     let theme = if p.light { egui::Theme::Light } else { egui::Theme::Dark };
     ctx.set_theme(theme);
     ctx.set_visuals_of(theme, v);
@@ -703,12 +763,20 @@ pub(crate) fn set_visuals(ctx: &egui::Context) {
 /// VT323, bundled once for the window and the save popups.
 pub(crate) static VT323: &[u8] = include_bytes!("../../assets/fonts/VT323-Regular.ttf");
 
-/// The fonts of replayvault.app, bundled (see assets\fonts for their licenses): Atkinson
-/// Hyperlegible for text (its bold as the "strong" family), VT323 (a VCR on-screen display font)
+/// The look's fonts (see `Fonts`), read only when they change. Those of replayvault.app are bundled
+/// (see assets\fonts for their licenses): Atkinson Hyperlegible for text (its bold as the "strong"
+/// and "bold" families), VT323 (a VCR on-screen display font)
 /// as "osd" for page titles and the recording readout, and Permanent Marker as "marker" for the
 /// tape labels. Segoe UI and Segoe UI Symbol from Windows sit behind them for characters they
-/// lack, like ✔ and ⚠.
+/// lack, like ✔ and ⚠. With Windows' fonts Segoe UI comes first (its semibold as "strong"), and
+/// Atkinson stands in for a file that isn't there.
 pub(crate) fn use_windows_fonts(ctx: &egui::Context) {
+    let site = look().fonts == Fonts::Site;
+    let id = egui::Id::NULL.with("fonts in use");
+    if ctx.data(|d| d.get_temp(id)) == Some(site) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, site));
     let dir = std::path::Path::new(&std::env::var("WINDIR").unwrap_or(r"C:\Windows".into())).join("Fonts");
     let load = |name: &str| std::fs::read(dir.join(name)).ok();
     let mut fonts = egui::FontDefinitions::default();
@@ -720,20 +788,20 @@ pub(crate) fn use_windows_fonts(ctx: &egui::Context) {
     ] {
         fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
     }
-    let mut fallback = vec![];
-    for (name, file) in [("segoe", "segoeui.ttf"), ("segoe-symbol", "seguisym.ttf")] {
+    let more: &[(&str, &str)] = if site { &[] } else { &[("segoe-semibold", "seguisb.ttf"), ("segoe-bold", "segoeuib.ttf")] };
+    for &(name, file) in [("segoe", "segoeui.ttf"), ("segoe-symbol", "seguisym.ttf")].iter().chain(more) {
         if let Some(data) = load(file) {
             fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(data)));
-            fallback.push(name.to_string());
         }
     }
-    let proportional = fonts.families.entry(egui::FontFamily::Proportional).or_default();
-    for (i, f) in ["atkinson".to_string()].into_iter().chain(fallback).enumerate() {
-        proportional.insert(i, f);
-    }
-    let rest = proportional.clone();
-    for (family, first) in [("strong", "atkinson-bold"), ("osd", "vt323"), ("marker", "marker")] {
-        let list = [first.to_string()].into_iter().chain(rest.iter().filter(|f| *f != "atkinson").cloned()).collect();
+    let there = |names: &[&str]| names.iter().filter(|n| fonts.font_data.contains_key(**n)).map(|n| n.to_string()).collect::<Vec<_>>();
+    let body = there(if site { &["atkinson", "segoe", "segoe-symbol"] } else { &["segoe", "atkinson", "segoe-symbol"] });
+    let (strong, bold) = if site { (there(&["atkinson-bold"]), there(&["atkinson-bold"])) } else { (there(&["segoe-semibold", "atkinson-bold"]), there(&["segoe-bold", "atkinson-bold"])) };
+    let (osd, marker) = (there(&["vt323"]), there(&["marker"]));
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().splice(0..0, body);
+    let rest = fonts.families[&egui::FontFamily::Proportional].clone();
+    for (family, first) in [("strong", strong), ("bold", bold), ("osd", osd), ("marker", marker)] {
+        let list = first.into_iter().chain(rest.iter().filter(|f| *f != "atkinson").cloned()).collect();
         fonts.families.insert(egui::FontFamily::Name(family.into()), list);
     }
     // Windows' icon font, for the sidebar and buttons.
@@ -851,6 +919,6 @@ pub(crate) fn focus_ring(ctx: &egui::Context) {
         && let Some(r) = ctx.memory(|m| m.focused()).and_then(|f| ctx.read_response(f))
     {
         let painter = ctx.layer_painter(r.layer_id).with_clip_rect(r.interact_rect.expand(3.0));
-        painter.rect_stroke(r.rect.expand(1.0), R_SMALL, egui::Stroke::new(2.0, accent()), egui::StrokeKind::Outside);
+        painter.rect_stroke(r.rect.expand(1.0), R_SMALL, egui::Stroke::new(2.0, accent_edge()), egui::StrokeKind::Outside);
     }
 }

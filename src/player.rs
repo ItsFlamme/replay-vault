@@ -737,11 +737,10 @@ mod tests {
         unsafe { _ = DestroyWindow(parent) };
     }
 
-    /// Plays the smallest real clip's video with three tone tracks (from a copy); skipped if
-    /// there's no clip.
+    /// Plays a made-up clip with three tone tracks.
     #[test]
-    fn plays_a_real_clip_and_lets_go_of_it() {
-        let Some(copy) = crate::media::tests::tone_clip("instant-replay-player-test.mp4") else { return };
+    fn plays_a_clip_and_lets_go_of_it() {
+        let copy = crate::media::tests::tone_clip("instant-replay-player-test.mp4");
         let expected = crate::media::duration(&copy).unwrap();
         let parent = hidden_window();
 

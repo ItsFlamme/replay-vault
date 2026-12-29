@@ -20,9 +20,11 @@ pub(crate) struct TrimEdit {
     /// Parts kept with Add part (start, end), in time order, shaded on the timeline. With any,
     /// Save joins them into one clip.
     pub(crate) parts: Vec<(f64, f64)>,
-    /// A GIF of the selection being made, then how that went.
+    /// A GIF of the selection being made, then how that went (or that the cut was cancelled).
     pub(crate) gif: Option<Arc<ExportJob>>,
     pub(crate) gif_msg: Option<String>,
+    /// When a cancelled cut or GIF was last picked up (see `cancel_button`).
+    pub(crate) stopped: Option<std::time::Instant>,
     /// Loud moments in the wave (media::loud_moments), worked out once it's there.
     pub(crate) loud: Option<Vec<f64>>,
 }
@@ -56,21 +58,23 @@ impl Drop for TrimEdit {
     }
 }
 
-/// Trim controls under the video: the timeline (drag the start or end edge you're over, or drag
-/// anywhere else to scrub), a preview of just the selection, and the cut. Returns false when cancelled.
-pub(crate) fn trim_controls(ui: &mut egui::Ui, p: &mut player::Player, t: &mut TrimEdit, split_on: bool, cfg: &Config) -> bool {
-    let len = t.len.max(0.1);
-    // Playback stays inside the selection: it stops on the end edge (start_playing begins it on
-    // the start edge). Checked every frame while playing, so it overshoots by a frame at most.
-    let playing = p.is_playing();
-    if playing {
+/// Keeps playback inside the selection: it stops on the end edge (start_playing begins it on the
+/// start edge). Checked every frame while playing, so it overshoots by a frame at most.
+pub(crate) fn hold_end(ctx: &egui::Context, p: &mut player::Player, t: &TrimEdit) {
+    if p.is_playing() {
         if p.position() >= t.end {
             p.pause();
             p.seek(t.end);
         } else {
-            ui.ctx().request_repaint();
+            ctx.request_repaint();
         }
     }
+}
+
+/// The trim's timeline at `at` seconds, and M, which jumps to the next loud moment. Returns the
+/// time to show, if it was moved along or an edge was.
+pub(crate) fn timeline(ui: &mut egui::Ui, t: &mut TrimEdit, at: f64, playing: bool) -> Option<f64> {
+    let len = t.len.max(0.1);
     // Borrowed, not copied: the worker writes it once and is done.
     let wave = t.wave.lock().unwrap();
     if wave.is_none() {
@@ -80,37 +84,120 @@ pub(crate) fn trim_controls(ui: &mut egui::Ui, p: &mut player::Player, t: &mut T
         t.loud = Some(media::loud_moments(w));
     }
     let loud = t.loud.as_deref().unwrap_or(&[]);
-    let mut scrub = range_bar(ui, len, &mut t.view, &mut t.start, &mut t.end, p.position(), playing, wave.as_deref().unwrap_or(&[]), loud, &t.parts);
+    let mut scrub = range_bar(ui, len, &mut t.view, &mut t.start, &mut t.end, at, playing, wave.as_deref().unwrap_or(&[]), loud, &t.parts);
     drop(wave);
     // M jumps to the next loud moment, around to the first after the last.
     if !ui.ctx().egui_wants_keyboard_input() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::M)) {
-        let at = p.position() + 0.1;
-        let later = loud.iter().copied().filter(|&m| m > at).min_by(f64::total_cmp);
+        let from = at + 0.1;
+        let later = loud.iter().copied().filter(|&m| m > from).min_by(f64::total_cmp);
         let jump = later.or_else(|| loud.iter().copied().min_by(f64::total_cmp));
         if let Some(m) = jump.filter(|m| !(t.view.0..t.view.0 + t.view.1).contains(m)) {
             t.view.0 = (m - t.view.1 / 2.0).clamp(0.0, len - t.view.1);
         }
         scrub = jump.or(scrub);
     }
+    scrub
+}
+
+/// What a trim's track sliders say on hover: `i` is the track's place, `name` its name.
+pub(crate) fn track_hint(t: &TrimEdit, i: usize, name: &str) -> String {
+    // Track 1 is the full mix: how to change one sound goes with its slider.
+    if t.gains.len() == 1 || i > 0 {
+        "How loud this sound is in the trimmed copy".to_string()
+    } else {
+        format!("How loud this sound is in the trimmed copy. {name} (track 1) is the full mix, so to change one sound, turn {name} down and use the others. Rename tracks on the Audio page.")
+    }
+}
+
+/// Why a clip with one track has one slider: new ones are already recorded with more, or can be.
+pub(crate) const ONE_TRACK_SPLIT: &str = "This clip was recorded with the game and your mic on one track, so they go up and down together. Clips saved from now on have them apart, with a slider each.";
+pub(crate) const ONE_TRACK: &str = "This clip has the game and your mic on one track, so they go up and down together. A clip can't be split afterwards, but new ones can be recorded with them apart.";
+
+/// How the trimmed copy is made: re-encoded or not, and where it may start.
+pub(crate) fn how_saved(t: &TrimEdit) -> &'static str {
+    if !t.parts.is_empty() {
+        "Save joins the parts in order into one clip, each starting right where you set it (it's re-encoded)."
+    } else if t.gains == media::track1(t.gains.len()) {
+        "Copied without re-encoding, so it may start up to 2 s early (at a keyframe)."
+    } else {
+        "The video is copied as is and may start up to 2 s early (at a keyframe); the sound is remixed at these levels into one track."
+    }
+}
+
+/// What the trim's save button says.
+pub(crate) fn save_text(t: &TrimEdit) -> String {
+    match &t.job {
+        Some(j) if !t.parts.is_empty() => format!("Saving {}%", j.pct.load(std::sync::atomic::Ordering::Relaxed)),
+        Some(_) => "Saving...".into(),
+        None if t.parts.is_empty() => "Save trimmed copy".into(),
+        None => format!("Save {} parts as one clip", t.parts.len()),
+    }
+}
+
+/// Starts saving the selection, or the parts joined, as a new clip in the background into t.job.
+pub(crate) fn start_save(t: &mut TrimEdit, ctx: &egui::Context) {
+    t.gif_msg = None;
+    let (src, start, end) = (t.path.clone(), t.start, t.end);
+    let gains = (t.gains != media::track1(t.gains.len())).then(|| t.gains.clone());
+    let parts: Vec<media::Part> = t.parts.iter().map(|&(start, end)| media::Part { path: t.path.clone(), start, end, gains: t.gains.clone() }).collect();
+    let what = format!("Trimmed {} to", src.display());
+    let named = src.clone();
+    t.job = Some(ExportJob::spawn(move || clips::copy_name(&named, "trim"), what, ctx, move |job, out| match &gains {
+        _ if !parts.is_empty() => media::join(&parts, out, false, None, &|f| job.progress(f), &|| job.cancelled()),
+        Some(g) => media::trim_mixed(&src, out, start, end, g, &|| job.cancelled()),
+        None => media::trim(&src, out, start, end, &|| job.cancelled()),
+    }));
+}
+
+/// The trim's Cancel button: its text, its hover text and whether it can be clicked. While a cut or a
+/// GIF is being made it stops that, and the trim stays open; otherwise it closes the trim, but not
+/// right after a job was cancelled, so a double click doesn't lose the trim and its parts.
+pub(crate) fn cancel_button(ctx: &egui::Context, t: &TrimEdit) -> (&'static str, &'static str, bool) {
+    let wait = t.stopped.map_or(std::time::Duration::ZERO, |at| std::time::Duration::from_millis(500).saturating_sub(at.elapsed()));
+    if !wait.is_zero() {
+        ctx.request_repaint_after(wait);
+    }
+    match (&t.job, &t.gif) {
+        (Some(j), _) | (None, Some(j)) if j.cancelled() => ("Cancelling...", "It stops in a moment", false),
+        (Some(_), _) => ("Cancel saving", "Stops saving. Nothing is kept of the new clip, and the original stays.", true),
+        (None, Some(_)) => ("Cancel GIF", "Stops making the GIF", true),
+        (None, None) => ("Cancel trim", CANCEL_HINT, wait.is_zero()),
+    }
+}
+
+/// The Cancel button was clicked. True when it closes the trim.
+pub(crate) fn cancel_clicked(t: &TrimEdit) -> bool {
+    let job = t.job.as_ref().or(t.gif.as_ref());
+    if let Some(j) = job {
+        j.cancel();
+    }
+    job.is_none()
+}
+
+/// Trim controls under the video: the timeline (drag the start or end edge you're over, or drag
+/// anywhere else to scrub), a preview of just the selection, and the cut. Returns false when cancelled.
+/// `failed` is why the last try didn't work.
+pub(crate) fn trim_controls(ui: &mut egui::Ui, p: &mut player::Player, t: &mut TrimEdit, split_on: bool, cfg: &Config, failed: Option<&str>) -> bool {
+    hold_end(ui.ctx(), p, t);
+    let (at, playing) = (p.position(), p.is_playing());
+    let scrub = timeline(ui, t, at, playing);
     if let Some(at) = scrub {
         p.pause();
         p.seek(at);
     }
     let busy = t.job.is_some() || t.gif.is_some();
-    let mut keep = true;
     ui.horizontal_wrapped(|ui| {
-        if button(ui, "Play selection").on_hover_text("Plays just the part you'll keep").clicked() {
+        if button(ui, "Play selection").on_hover_text(SELECTION_HINT).clicked() {
             p.seek(t.start);
             p.play();
         }
     });
     parts_row(ui, t, busy);
     // A volume per audio track, heard live. Only clips recorded with separate tracks have more than one.
-    let untouched = t.gains == media::track1(t.gains.len());
     if !t.gains.is_empty() {
         let one = t.gains.len() == 1;
         let mut changed = false;
-        for (i, g) in t.gains.iter_mut().enumerate() {
+        for i in 0..t.gains.len() {
             ui.horizontal(|ui| {
                 let name = if one {
                     "Volume".to_string()
@@ -118,15 +205,10 @@ pub(crate) fn trim_controls(ui: &mut egui::Ui, p: &mut player::Player, t: &mut T
                     track_name(cfg, i)
                 };
                 ui.add_sized([130.0, 18.0], egui::Label::new(&name));
-                let mut pct = *g * 100.0;
-                // Track 1 is the full mix: how to change one sound goes with its slider.
-                let about = if one || i > 0 {
-                    "How loud this sound is in the trimmed copy".to_string()
-                } else {
-                    format!("How loud this sound is in the trimmed copy. {name} (track 1) is the full mix, so to change one sound, turn {name} down and use the others. Rename tracks on the Audio page.")
-                };
+                let mut pct = t.gains[i] * 100.0;
+                let about = track_hint(t, i, &name);
                 if ui.add(egui::Slider::new(&mut pct, 0.0..=200.0).suffix("%").integer()).on_hover_text(about).changed() {
-                    *g = pct / 100.0;
+                    t.gains[i] = pct / 100.0;
                     changed = true;
                 }
             });
@@ -137,21 +219,15 @@ pub(crate) fn trim_controls(ui: &mut egui::Ui, p: &mut player::Player, t: &mut T
         // A clip with one track: why there's one slider, kept on screen.
         let muted = |text| RichText::new(text).small().color(pal().muted);
         if one && split_on {
-            ui.label(muted("This clip was recorded with the game and your mic on one track, so they go up and down together. Clips saved from now on have them apart, with a slider each."));
+            ui.label(muted(ONE_TRACK_SPLIT));
         } else if one {
-            ui.label(muted("This clip has the game and your mic on one track, so they go up and down together. A clip can't be split afterwards, but new ones can be recorded with them apart."));
-            if button(ui, "Record game and mic apart").on_hover_text("New clips get your mic on its own track. Takes effect after Save.").clicked() {
+            ui.label(muted(ONE_TRACK));
+            if button(ui, "Record game and mic apart").on_hover_text(SPLIT_HINT).clicked() {
                 t.want_split = true;
             }
         }
     }
-    let how = if !t.parts.is_empty() {
-        "Save joins the parts in order into one clip, each starting right where you set it (it's re-encoded)."
-    } else if untouched {
-        "Copied without re-encoding, so it may start up to 2 s early (at a keyframe)."
-    } else {
-        "The video is copied as is and may start up to 2 s early (at a keyframe); the sound is remixed at these levels into one track."
-    };
+    let how = how_saved(t);
     ui.label(
         RichText::new(format!(
             "{} to {}  ·  {} long. {how} The original is kept.",
@@ -162,31 +238,8 @@ pub(crate) fn trim_controls(ui: &mut egui::Ui, p: &mut player::Player, t: &mut T
         .small()
         .color(pal().muted),
     );
-    ui.horizontal(|ui| {
-        let text = match &t.job {
-            Some(j) if !t.parts.is_empty() => format!("Saving {}%", j.pct.load(std::sync::atomic::Ordering::Relaxed)),
-            Some(_) => "Saving...".into(),
-            None if t.parts.is_empty() => "Save trimmed copy".into(),
-            None => format!("Save {} parts as one clip", t.parts.len()),
-        };
-        if primary(ui, !busy, RichText::new(text).strong(), egui::Vec2::ZERO).on_hover_text("Saves the kept part as a new clip. The original stays.").clicked() {
-            let (src, start, end) = (t.path.clone(), t.start, t.end);
-            let gains = (!untouched).then(|| t.gains.clone());
-            let parts: Vec<media::Part> = t.parts.iter().map(|&(start, end)| media::Part { path: t.path.clone(), start, end, gains: t.gains.clone() }).collect();
-            let what = format!("Trimmed {} to", src.display());
-            let named = src.clone();
-            t.job = Some(ExportJob::spawn(move || clips::copy_name(&named, "trim"), what, ui.ctx(), move |job, out| match &gains {
-                _ if !parts.is_empty() => media::join(&parts, out, false, None, &|f| job.progress(f), &|| false),
-                Some(g) => media::trim_mixed(&src, out, start, end, g),
-                None => media::trim(&src, out, start, end),
-            }));
-        }
-        gif_button(ui, t, busy);
-        if cap(ui, !busy, egui::Button::new("Cancel trim")).on_hover_text("Stops trimming without saving anything").clicked() {
-            keep = false;
-        }
-    });
-    if let Some(msg) = &t.gif_msg {
+    let keep = save_row(ui, t, busy);
+    for msg in t.gif_msg.as_deref().into_iter().chain(failed) {
         ui.label(RichText::new(msg).color(accent_light()));
     }
     if busy {
@@ -194,6 +247,30 @@ pub(crate) fn trim_controls(ui: &mut egui::Ui, p: &mut player::Player, t: &mut T
     }
     keep
 }
+
+/// Save, Save as GIF and Cancel. Returns false when the trim is to be closed.
+pub(crate) fn save_row(ui: &mut egui::Ui, t: &mut TrimEdit, busy: bool) -> bool {
+    let mut keep = true;
+    ui.horizontal(|ui| {
+        if primary(ui, !busy, RichText::new(save_text(t)).strong(), egui::Vec2::ZERO).on_hover_text(SAVE_HINT).clicked() {
+            start_save(t, ui.ctx());
+        }
+        gif_button(ui, t, busy);
+        let (text, hint, on) = cancel_button(ui.ctx(), t);
+        if cap(ui, on, egui::Button::new(text)).on_hover_text(hint).clicked() {
+            keep = !cancel_clicked(t);
+        }
+    });
+    keep
+}
+
+/// Hover texts for the trim's buttons.
+pub(crate) const SELECTION_HINT: &str = "Plays just the part you'll keep";
+pub(crate) const SAVE_HINT: &str = "Saves the kept part as a new clip. The original stays.";
+pub(crate) const CANCEL_HINT: &str = "Stops trimming without saving anything";
+pub(crate) const GIF_HINT: &str = "A looping GIF of the selection, 480 px wide, no sound";
+pub(crate) const PART_HINT: &str = "Keep the selection as a part, then pick another. The parts are saved in order as one clip.";
+pub(crate) const SPLIT_HINT: &str = "New clips get your mic on its own track. Takes effect after Save.";
 
 /// "Save as GIF" for the selection, only when it's short (media::GIF_MAX_SECS); made in the
 /// background into t.gif.
@@ -204,17 +281,39 @@ pub(crate) fn gif_button(ui: &mut egui::Ui, t: &mut TrimEdit, busy: bool) {
         None => "Save as GIF".into(),
     };
     let gif = cap(ui, !busy && short, egui::Button::new(gif_text))
-        .on_hover_text("A looping GIF of the selection, 480 px wide, no sound")
-        .on_disabled_hover_text(if short { "Wait for the save to finish." } else { "GIFs are up to 15 s. Make the selection shorter." });
+        .on_hover_text(GIF_HINT)
+        .on_disabled_hover_text(gif_off(short));
     if !short {
         ui.label(RichText::new("GIF: 15 s max").small().color(pal().muted));
     }
     if gif.clicked() {
-        let (src, start, end) = (t.path.clone(), t.start, t.end);
-        let what = format!("Made a GIF of {} at", src.display());
-        let named = t.path.with_extension("gif");
-        t.gif = Some(ExportJob::spawn(move || clips::copy_name(&named, "GIF"), what, ui.ctx(), move |job, out| media::save_gif(&src, out, start, end, &|f| job.progress(f))));
-        t.gif_msg = None;
+        start_gif(t, ui.ctx());
+    }
+}
+
+/// Why Save as GIF can't be clicked: the selection is too long, or (`short`) something is being saved.
+pub(crate) fn gif_off(short: bool) -> &'static str {
+    if short { "Wait for the save to finish." } else { "GIFs are up to 15 s. Make the selection shorter." }
+}
+
+pub(crate) fn start_gif(t: &mut TrimEdit, ctx: &egui::Context) {
+    let (src, start, end) = (t.path.clone(), t.start, t.end);
+    let what = format!("Made a GIF of {} at", src.display());
+    let named = t.path.with_extension("gif");
+    t.gif = Some(ExportJob::spawn(move || clips::copy_name(&named, "GIF"), what, ctx, move |job, out| media::save_gif(&src, out, start, end, &|f| job.progress(f), &|| job.cancelled())));
+    t.gif_msg = None;
+}
+
+/// Said once a GIF or a cut was cancelled.
+fn cancelled_note(gif: bool) -> &'static str {
+    if gif { "GIF cancelled." } else { "Saving cancelled. The original is as it was." }
+}
+
+/// Keeps the selection as a part, in time order.
+pub(crate) fn add_part(t: &mut TrimEdit) {
+    if !t.parts.contains(&(t.start, t.end)) {
+        t.parts.push((t.start, t.end));
+        t.parts.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
 }
 
@@ -227,10 +326,9 @@ pub(crate) const PART_EDGE: Color32 = Color32::from_rgb(110, 200, 178);
 /// chip per part with its times and a button to take it off.
 pub(crate) fn parts_row(ui: &mut egui::Ui, t: &mut TrimEdit, busy: bool) {
     ui.horizontal_wrapped(|ui| {
-        let add = cap(ui, !busy, icon_button(icon::ADD, "Add part")).on_hover_text("Keep the selection as a part, then pick another. The parts are saved in order as one clip.");
-        if add.clicked() && !t.parts.contains(&(t.start, t.end)) {
-            t.parts.push((t.start, t.end));
-            t.parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let add = cap(ui, !busy, icon_button(icon::ADD, "Add part")).on_hover_text(PART_HINT);
+        if add.clicked() {
+            add_part(t);
         }
         let mut remove = None;
         // With tape labels, each part is a little tape label striped in the parts' green.
@@ -262,6 +360,9 @@ pub(crate) fn parts_row(ui: &mut egui::Ui, t: &mut TrimEdit, busy: bool) {
 const TRIM_HOW: &str = "Drag the purple edges to set the start and end. Ctrl+scroll zooms; then scroll, or drag the strip under it, to move along.";
 const TRIM_HOW_LOUD: &str = "Drag the purple edges to set the start and end. Ctrl+scroll zooms; then scroll, or drag the strip under it, to move along. Yellow marks are loud moments: click one, or press M for the next.";
 
+/// The same in few words, to fit between the timeline and the video over it.
+const TRIM_HOW_SHORT: &str = "Drag an edge to trim, or anywhere else to look through. Ctrl+scroll zooms, then scroll moves along. M: next loud moment.";
+
 /// A timeline with the kept part shaded between two edges, plus the playhead. Point at the start
 /// or end edge and drag to move it (it lights up while you're on it); drag anywhere else to scrub.
 /// Returns the time to show: the edge being moved, or where you're scrubbing.
@@ -284,9 +385,12 @@ pub(crate) fn range_bar(ui: &mut egui::Ui, len: f64, view: &mut (f64, f64), star
     }
     const REACH: f32 = 10.0; // how close to an edge counts as on it
     const STRIP: f32 = 10.0; // the bottom of the bar that grabs the in-view strip
-    let height = if wave.is_empty() { 36.0 } else { 64.0 };
+    // In the gallery the bar is its own panel, as tall before the sound is there: the video above
+    // takes what it leaves. Its edges are solid handles.
+    let gallery = look().pages == Pages::Gallery;
+    let height = if wave.is_empty() && !gallery { 36.0 } else { 64.0 };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click_and_drag());
-    let resp = resp.on_hover_text(if loud.is_empty() { TRIM_HOW } else { TRIM_HOW_LOUD });
+    let resp = if gallery { resp } else { resp.on_hover_text(if loud.is_empty() { TRIM_HOW } else { TRIM_HOW_LOUD }) };
     // Zoomed in down to one second across the bar.
     let fit = |v: &mut (f64, f64)| {
         v.1 = v.1.clamp(len.min(1.0), len);
@@ -366,20 +470,20 @@ pub(crate) fn range_bar(ui: &mut egui::Ui, len: f64, view: &mut (f64, f64), star
     let active = if resp.is_pointer_button_down_on() { grab } else { resp.hover_pos().map(|p| under(p.x, *start, *end)) };
     // Clipped to the bar: zoomed in, the selection and edges can be partly or wholly off it.
     let painter = ui.painter_at(rect);
-    let track_h = if wave.is_empty() { 8.0 } else { height / 2.0 - 4.0 };
+    let track_h = if gallery { height / 2.0 } else if wave.is_empty() { 8.0 } else { height / 2.0 - 4.0 };
     let track = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.center().y - track_h), egui::pos2(rect.right(), rect.center().y + track_h));
-    painter.rect_filled(track, 4.0, pal().raised);
+    painter.rect_filled(track, if gallery { R_SMALL } else { 4 }, if gallery { pal().card } else { pal().raised });
     for &(s, e) in parts {
         let r = egui::Rect::from_min_max(egui::pos2(x_of(s), track.top()), egui::pos2(x_of(e), track.bottom()));
         painter.rect_filled(r, 2.0, PART_FILL);
         painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0, PART_EDGE), egui::StrokeKind::Inside);
     }
-    let sel =egui::Rect::from_min_max(egui::pos2(x_of(*start), track.top()), egui::pos2(x_of(*end), track.bottom()));
-    painter.rect_filled(sel, 2.0, accent_dim());
+    let sel = egui::Rect::from_min_max(egui::pos2(x_of(*start), track.top()), egui::pos2(x_of(*end), track.bottom()));
+    painter.rect_filled(sel, if gallery { 6.0 } else { 2.0 }, if gallery { picked_row().0 } else { accent_dim() });
     // The sound, a bar every 2 px mirrored around the middle, brighter inside the kept part.
     // Square root so quiet parts still show.
     let t_at = |x: f32| v.0 + ((x - rect.left()) / rect.width()) as f64 * v.1;
-    let half = track_h - 2.0;
+    let half = track_h - if gallery { 6.0 } else { 2.0 };
     let mut x = rect.left();
     while x < rect.right() && !wave.is_empty() {
         let (a, b) = (t_at(x), t_at(x + 2.0));
@@ -389,13 +493,17 @@ pub(crate) fn range_bar(ui: &mut egui::Ui, len: f64, view: &mut (f64, f64), star
             let h = steps.iter().fold(0.0f32, |m, &s| m.max(s)).sqrt() * half;
             if h >= 0.5 {
                 let kept = a >= *start && a <= *end;
-                let color = if kept { Color32::from_rgba_unmultiplied(200, 170, 255, 210) } else { Color32::from_rgba_unmultiplied(150, 150, 165, 110) };
+                let color = if gallery { if kept { pal().text } else { pal().muted } } else if kept { Color32::from_rgba_unmultiplied(200, 170, 255, 210) } else { Color32::from_rgba_unmultiplied(150, 150, 165, 110) };
                 painter.line_segment([egui::pos2(x + 1.0, rect.center().y - h), egui::pos2(x + 1.0, rect.center().y + h)], egui::Stroke::new(1.5, color));
             }
         }
         x += 2.0;
     }
-    painter.rect_stroke(sel, 2.0, egui::Stroke::new(1.5, accent()), egui::StrokeKind::Inside);
+    if gallery {
+        painter.rect_stroke(sel, 6.0, egui::Stroke::new(2.0, accent_light()), egui::StrokeKind::Inside);
+    } else {
+        painter.rect_stroke(sel, 2.0, egui::Stroke::new(1.5, accent()), egui::StrokeKind::Inside);
+    }
     for x in loud.iter().map(|&m| x_of(m)) {
         let top = rect.top();
         painter.line_segment([egui::pos2(x, top + 6.0), egui::pos2(x, track.bottom())], egui::Stroke::new(1.0, pal().amber.gamma_multiply(0.5)));
@@ -403,11 +511,22 @@ pub(crate) fn range_bar(ui: &mut egui::Ui, len: f64, view: &mut (f64, f64), star
     }
     for (edge, x) in [(Grab::Start, x_of(*start)), (Grab::End, x_of(*end))] {
         let lit = active == Some(edge);
+        if gallery {
+            // Mostly inside the selection, with a notch to hold it by.
+            let inward = if edge == Grab::Start { 1.0 } else { -1.0 };
+            let middle = egui::pos2(x + 3.0 * inward, rect.center().y);
+            painter.rect_filled(egui::Rect::from_center_size(middle, egui::vec2(if lit { 13.0 } else { 10.0 }, height)), 4.0, accent_light());
+            painter.rect_filled(egui::Rect::from_center_size(middle, egui::vec2(1.5, 16.0)), 0.0, pal().bg);
+            continue;
+        }
         let size = if lit { egui::vec2(9.0, height - 2.0) } else { egui::vec2(6.0, height - 6.0) };
         painter.rect_filled(egui::Rect::from_center_size(egui::pos2(x, rect.center().y), size), 3.0, if lit { pal().text } else { accent() });
     }
     let px = x_of(show.unwrap_or(playhead));
     painter.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], egui::Stroke::new(2.0, pal().text));
+    if gallery {
+        painter.add(egui::Shape::convex_polygon(vec![egui::pos2(px - 5.0, rect.top()), egui::pos2(px + 5.0, rect.top()), egui::pos2(px, rect.top() + 6.0)], pal().text, egui::Stroke::NONE));
+    }
     // Zoomed in: a thin strip along the bottom shows which part of the clip is in view, thicker
     // while pointed at or dragged.
     let strip_lit = active == Some(Grab::View) || (!resp.is_pointer_button_down_on() && resp.hover_pos().is_some_and(on_strip));
@@ -426,6 +545,10 @@ pub(crate) fn range_bar(ui: &mut egui::Ui, len: f64, view: &mut (f64, f64), star
     } else {
         egui::CursorIcon::PointingHand
     };
+    if gallery {
+        tip(resp, egui::RectAlign::TOP, rect.width() - 12.0, TRIM_HOW_SHORT).on_hover_cursor(cursor);
+        return show;
+    }
     resp.on_hover_text("Drag an edge to set the start or end, or drag anywhere else to look through the clip. Zoomed in, scroll or drag the strip along the bottom to move along.").on_hover_cursor(cursor);
     show
 }
@@ -440,6 +563,67 @@ pub(crate) fn start_playing(p: &mut player::Player, range: Option<(f64, f64)>) {
         }
     }
     p.play();
+}
+
+/// The open clip's keys; `range` is the selection while trimming.
+pub(crate) fn player_keys(ui: &egui::Ui, p: &mut player::Player, range: Option<(f64, f64)>) {
+    // Space plays and pauses, unless a text box has the keyboard. Taken before any button is
+    // drawn, so a focused button doesn't also get pressed by it.
+    if !ui.ctx().egui_wants_keyboard_input() {
+        use egui::Key;
+        let [space, j, k, l, back, on] = ui.input_mut(|i| [Key::Space, Key::J, Key::K, Key::L, Key::Comma, Key::Period].map(|key| i.consume_key(egui::Modifiers::NONE, key)));
+        let playing = p.is_playing();
+        if space {
+            if playing { p.pause() } else { start_playing(p, range) }
+        }
+        // K stops (back to normal speed). L plays, then 2x, 4x; J plays at half speed, then
+        // slower, or steps L's speed back down. Windows' player can't play these clips backwards.
+        if k {
+            p.pause();
+            p.set_rate(1.0);
+        }
+        if l || j {
+            let rate = match (playing, l) {
+                (false, true) => 1.0,
+                (false, false) => 0.5,
+                (true, true) => (p.rate() * 2.0).min(4.0),
+                (true, false) => (p.rate() / 2.0).max(0.25),
+            };
+            p.set_rate(rate);
+            if !playing {
+                start_playing(p, range);
+            }
+        }
+        // , and . step a frame back or on.
+        if back || on {
+            p.step(on);
+        }
+    }
+}
+
+/// The player's keys, for hover texts.
+pub(crate) const KEYS_HINT: &str = "Space plays and pauses. J slower, K stop, L faster. , and . step one frame.";
+pub(crate) const DRAG_HINT: &str = "Drag this into Discord, a browser or a folder to share or copy the clip. Click to copy it, then paste.";
+
+fn copied_id() -> egui::Id {
+    egui::Id::NULL.with("player copied")
+}
+
+/// Whether the open clip was copied in the last 2 s, for Drag out to say so.
+pub(crate) fn just_copied(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<std::time::Instant>(copied_id())).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+}
+
+/// Copies the open clip's file; why it couldn't, if so.
+pub(crate) fn copy_open(ctx: &egui::Context, path: &std::path::Path) -> Option<String> {
+    match clips::copy_file(path) {
+        Ok(()) => {
+            ctx.data_mut(|d| d.insert_temp(copied_id(), std::time::Instant::now()));
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+            None
+        }
+        Err(e) => Some(format!("Couldn't copy it: {e:#}")),
+    }
 }
 
 /// The VCR's on-screen display, beside the play button: PLAY or PAUSE in the display's green,
@@ -484,45 +668,18 @@ impl App {
     /// An open clip, filling the Clips page: back to the grid, the video as big as fits with
     /// room for the controls, play/pause and time, then the seek bar or the trim tools.
     pub(crate) fn player_page(&mut self, ui: &mut egui::Ui) {
+        if look().pages == Pages::Gallery {
+            self.viewer_page(ui);
+            return;
+        }
         // A trim only belongs to the clip it was started on.
         if self.trim.as_ref().is_some_and(|t| self.player.as_ref().is_none_or(|(p, _)| *p != t.path)) {
             self.trim = None;
         }
         let Some((path, p)) = &mut self.player else { return };
         let path = path.clone();
-        // Space plays and pauses, unless a text box has the keyboard. Taken before any button is
-        // drawn, so a focused button doesn't also get pressed by it.
         let range = self.trim.as_ref().map(|t| (t.start, t.end));
-        if !ui.ctx().egui_wants_keyboard_input() {
-            use egui::Key;
-            let [space, j, k, l, back, on] = ui.input_mut(|i| [Key::Space, Key::J, Key::K, Key::L, Key::Comma, Key::Period].map(|key| i.consume_key(egui::Modifiers::NONE, key)));
-            let playing = p.is_playing();
-            if space {
-                if playing { p.pause() } else { start_playing(p, range) }
-            }
-            // K stops (back to normal speed). L plays, then 2x, 4x; J plays at half speed, then
-            // slower, or steps L's speed back down. Windows' player can't play these clips backwards.
-            if k {
-                p.pause();
-                p.set_rate(1.0);
-            }
-            if l || j {
-                let rate = match (playing, l) {
-                    (false, true) => 1.0,
-                    (false, false) => 0.5,
-                    (true, true) => (p.rate() * 2.0).min(4.0),
-                    (true, false) => (p.rate() / 2.0).max(0.25),
-                };
-                p.set_rate(rate);
-                if !playing {
-                    start_playing(p, range);
-                }
-            }
-            // , and . step a frame back or on.
-            if back || on {
-                p.step(on);
-            }
-        }
+        player_keys(ui, p, range);
         let (mut close, mut begin_trim, mut drag_at, mut copy_error) = (false, false, None, None);
         let trimming = self.trim.is_some();
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -540,20 +697,11 @@ impl App {
                     clips::open(&path, true);
                 }
                 // The clip's card isn't on screen here, so this is what drags it out.
-                let id = egui::Id::NULL.with("player copied");
-                let copied = ui.ctx().data(|d| d.get_temp::<std::time::Instant>(id)).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
-                let out = cap(ui, true, icon_button(icon::SHARE, if copied { "Copied" } else { "Drag out" }).sense(egui::Sense::click_and_drag()))
-                    .on_hover_text("Drag this into Discord, a browser or a folder to share or copy the clip. Click to copy it, then paste.");
+                let out = cap(ui, true, icon_button(icon::SHARE, if just_copied(ui.ctx()) { "Copied" } else { "Drag out" }).sense(egui::Sense::click_and_drag())).on_hover_text(DRAG_HINT);
                 if out.drag_started() {
                     drag_at = Some(out.interact_pointer_pos().unwrap_or(out.rect.center()));
                 } else if out.clicked() {
-                    match clips::copy_file(&path) {
-                        Ok(()) => {
-                            ui.ctx().data_mut(|d| d.insert_temp(id, std::time::Instant::now()));
-                            ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
-                        }
-                        Err(e) => copy_error = Some(format!("Couldn't copy it: {e:#}")),
-                    }
+                    copy_error = Some(copy_open(ui.ctx(), &path));
                 }
             });
         });
@@ -577,8 +725,7 @@ impl App {
         ui.horizontal(|ui| {
             let playing = p.is_playing();
             let (glyph, text) = if playing { (icon::PAUSE, "Pause") } else { (icon::PLAY, "Play") };
-            let keys = "Space plays and pauses. J slower, K stop, L faster. , and . step one frame.";
-            if cap(ui, true, icon_button(glyph, text).min_size(egui::vec2(96.0, 32.0))).on_hover_text(keys).clicked() {
+            if cap(ui, true, icon_button(glyph, text).min_size(egui::vec2(96.0, 32.0))).on_hover_text(KEYS_HINT).clicked() {
                 if playing { p.pause() } else { start_playing(p, range) }
             }
             if look().player_osd {
@@ -607,14 +754,13 @@ impl App {
             egui::ScrollArea::vertical().id_salt("trim").auto_shrink(false).show(ui, |ui| self.trim_panel(ui));
         }
         if let Some(at) = drag_at {
-            if let Err(e) = crate::drag_out::start(std::slice::from_ref(&path)) {
-                self.clips_msg = Some(format!("Couldn't drag it out: {e:#}"));
-            }
-            // Windows took the button's release; egui still thinks it's down until it's told.
-            self.drag_out_ended = Some(at);
+            self.drag_open(&path, at);
         }
-        if copy_error.is_some() {
-            self.clips_msg = copy_error;
+        if let Some(failed) = copy_error {
+            self.clear_failed();
+            if let Some(e) = failed {
+                self.clip_failed(e);
+            }
         }
         if begin_trim {
             self.begin_trim(&path);
@@ -623,6 +769,32 @@ impl App {
             self.close_trim();
             self.player = None;
         }
+    }
+
+    /// Says why something done with the open clip didn't work: on its page, and back on Clips.
+    pub(crate) fn clip_failed(&mut self, why: String) {
+        self.clips_msg = Some(why.clone());
+        self.open_failed = Some(why);
+    }
+
+    /// Something done with the open clip is tried again: what it said last time goes, here and
+    /// back on Clips (another message there stays).
+    pub(crate) fn clear_failed(&mut self) {
+        if let Some(why) = self.open_failed.take()
+            && self.clips_msg.as_ref() == Some(&why)
+        {
+            self.clips_msg = None;
+        }
+    }
+
+    /// Drags the open clip out of the window, from `at`.
+    pub(crate) fn drag_open(&mut self, path: &std::path::PathBuf, at: egui::Pos2) {
+        self.clear_failed();
+        if let Err(e) = crate::drag_out::start(std::slice::from_ref(path)) {
+            self.clip_failed(format!("Couldn't drag it out: {e:#}"));
+        }
+        // Windows took the button's release; egui still thinks it's down until it's told.
+        self.drag_out_ended = Some(at);
     }
 
     /// Opens `path` paused in the player with the whole clip selected for trimming.
@@ -636,7 +808,7 @@ impl App {
             Some((p, player)) if p == path => {
                 player.pause();
                 let len = player.duration().or_else(|| media::duration(path).ok()).unwrap_or(0.0);
-                self.clips_msg = None;
+                (self.clips_msg, self.open_failed) = (None, None);
                 let gains = media::track1(player.audio_tracks());
                 player.set_track_gains(&gains);
                 let wave: Arc<std::sync::Mutex<Option<Vec<f32>>>> = Arc::default();
@@ -651,7 +823,7 @@ impl App {
                         *s.lock().unwrap() = Some(peaks);
                     }
                 });
-                self.trim = Some(TrimEdit { path: path.to_path_buf(), len, start: 0.0, end: len, view: (0.0, len), gains, want_split: false, wave, job: None, parts: Vec::new(), gif: None, gif_msg: None, loud: None });
+                self.trim = Some(TrimEdit { path: path.to_path_buf(), len, start: 0.0, end: len, view: (0.0, len), gains, want_split: false, wave, job: None, parts: Vec::new(), gif: None, gif_msg: None, stopped: None, loud: None });
             }
             _ => self.clips_msg = Some("Can't open that clip here for trimming.".into()),
         }
@@ -662,21 +834,30 @@ impl App {
         let split_on = self.cfg.track_count > 1;
         let (Some(t), Some((_, p))) = (&mut self.trim, &mut self.player) else { return };
         let mut keep = true;
-        let cfg = &self.cfg;
-        card(ui, "Trim", |ui| keep = trim_controls(ui, p, t, split_on, cfg));
-        if t.want_split {
-            // Set it up and show it in the Audio tab, where Save puts it into effect.
-            self.split_tracks();
-            self.tab = Tab::Audio;
-            keep = false;
+        let (cfg, failed, saving) = (&self.cfg, self.open_failed.as_deref(), t.job.is_some());
+        card(ui, "Trim", |ui| keep = trim_controls(ui, p, t, split_on, cfg, failed));
+        let (want_split, started) = (t.want_split, t.job.is_some() && !saving);
+        if started {
+            self.clear_failed();
         }
-        if !keep {
+        if want_split {
+            self.split_from_trim();
+        } else if !keep {
             self.close_trim();
         }
     }
 
+    /// "Record game and mic apart": sets it up and shows it in the Audio tab, where Save puts it
+    /// into effect.
+    pub(crate) fn split_from_trim(&mut self) {
+        self.split_tracks();
+        self.tab = Tab::Audio;
+        self.close_trim();
+    }
+
     /// Ends the trim, with the clip playing its usual sound again (track 1) if it's still open.
     pub(crate) fn close_trim(&mut self) {
+        self.open_failed = None;
         if let (Some(t), Some((path, p))) = (self.trim.take(), &mut self.player)
             && *path == t.path
         {
@@ -692,15 +873,16 @@ impl App {
             let mut done = Vec::new();
             left.retain(|(j, gif)| match j.done.lock().unwrap().take() {
                 Some(r) => {
-                    done.push((r, *gif));
+                    done.push((r, *gif, j.cancelled()));
                     false
                 }
                 None => true,
             });
             done
         };
-        for (result, gif) in left {
+        for (result, gif, cancelled) in left {
             self.clips_msg = Some(match (result, gif) {
+                (Err(_), _) if cancelled => cancelled_note(gif).into(),
                 (Ok(out), true) => saved_note(&out),
                 (Ok(out), false) => format!("Saved {}. The original is kept.", out.file_name().unwrap_or_default().to_string_lossy()),
                 (Err(e), true) => format!("Couldn't make the GIF: {e}"),
@@ -710,9 +892,13 @@ impl App {
         }
         let Some(t) = &mut self.trim else { return };
         // A GIF leaves the trim open, to make another or save the cut too.
-        if let Some(done) = t.gif.as_ref().and_then(|g| g.done.lock().unwrap().take()) {
+        if let Some((done, cancelled)) = t.gif.as_ref().and_then(|g| Some((g.done.lock().unwrap().take()?, g.cancelled()))) {
             t.gif = None;
             t.gif_msg = Some(match done {
+                Err(_) if cancelled => {
+                    t.stopped = Some(std::time::Instant::now());
+                    cancelled_note(true).into()
+                }
                 Ok(out) => {
                     self.rescan_now = true;
                     saved_note(&out)
@@ -721,8 +907,13 @@ impl App {
             });
         }
         let Some(job) = &t.job else { return };
-        let done = job.done.lock().unwrap().take();
+        let (done, cancelled) = (job.done.lock().unwrap().take(), job.cancelled());
         match done {
+            Some(Err(_)) if cancelled => {
+                t.job = None;
+                t.stopped = Some(std::time::Instant::now());
+                t.gif_msg = Some(cancelled_note(false).into());
+            }
             Some(Ok(out)) => {
                 t.job = None;
                 self.clips_msg = Some(format!("Saved {}. The original is kept.", out.file_name().unwrap_or_default().to_string_lossy()));
@@ -730,8 +921,8 @@ impl App {
                 self.close_trim();
             }
             Some(Err(e)) => {
-                self.clips_msg = Some(format!("Trim didn't work: {e}"));
                 t.job = None;
+                self.clip_failed(format!("Trim didn't work: {e}"));
             }
             None => {}
         }
@@ -746,6 +937,7 @@ impl App {
     /// opening is let go.
     fn open_clip(&mut self, path: &std::path::Path, trim: bool) {
         self.player = None; // lets go of the old file first
+        self.open_failed = None;
         let (tx, woke) = std::sync::mpsc::channel();
         let src = path.to_path_buf();
         std::thread::spawn(move || _ = tx.send(player::wake(&src)));

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use crate::kept::Kept;
 use crate::media;
 
 #[derive(Clone)]
@@ -13,6 +14,10 @@ pub struct Clip {
     pub name: String,
     pub bytes: u64,
     pub modified: SystemTime,
+    /// Since when it's been here as it is: the later of created and modified. An old video copied
+    /// into the clips folder keeps its old modified date, but Windows creates it now. What
+    /// auto-cleanup and the archive go by.
+    pub since: SystemTime,
     /// The subfolder it's in (a game, "Recordings"), or None for the clips folder itself.
     pub group: Option<String>,
     pub is_picture: bool,
@@ -73,7 +78,7 @@ pub fn list_read(folder: &str, max: usize) -> (Vec<Clip>, Vec<PathBuf>) {
             if modified.elapsed().is_ok_and(|age| age.as_secs() < 15) && crate::recorder::held_for_writing(&path) {
                 return None;
             }
-            Some(Clip { name: path.file_name()?.to_string_lossy().into_owned(), bytes: m.len(), modified, path, group, is_picture })
+            Some(Clip { name: path.file_name()?.to_string_lossy().into_owned(), bytes: m.len(), modified, since: m.created().map_or(modified, |c| c.max(modified)), path, group, is_picture })
         })
         .collect();
     clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
@@ -181,13 +186,14 @@ fn title_in_front() -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// "VALORANT  " -> "VALORANT", "Elden Ring - v1.2" -> "Elden Ring"; nothing usable -> "Desktop".
+/// "VALORANT  " -> "VALORANT", "Elden Ring - v1.2" -> "Elden Ring"; nothing usable, or Windows' own
+/// (the desktop, the firewall's prompt) -> "Desktop".
 pub(crate) fn folder_name_from_title(title: &str) -> String {
     let title = [" - ", " | ", " \u{2014} ", ": "].iter().fold(title, |t, sep| t.split(sep).next().unwrap_or(t));
     let clean = windows_safe(title);
     let clean = clean.as_str();
     // Only dots ("..") would name a folder outside the clips folder.
-    if clean.chars().all(|c| c == '.' || c.is_whitespace()) || clean == "Program Manager" {
+    if clean.chars().all(|c| c == '.' || c.is_whitespace()) || ["Program Manager", "Windows Security", "Windows Security Alert"].contains(&clean) {
         return "Desktop".into();
     }
     clean.chars().take(60).collect::<String>().trim().to_string()
@@ -247,26 +253,42 @@ pub fn placed_stem(stem: &str, prefix: &str) -> String {
 /// how long that took. To another drive or a NAS, which Windows can't move to, it's copied,
 /// checked and then removed.
 pub fn move_into(path: &Path, dir: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    move_into_by(path, dir, prefix, move_new)
+}
+
+/// `move_into`, with the file renamed by `shift` (`move_new`).
+fn move_into_by(path: &Path, dir: &Path, prefix: &str, shift: impl Fn(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<PathBuf> {
     if path.parent() == Some(dir) && prefix.is_empty() {
         return Ok(path.to_path_buf());
     }
     std::fs::create_dir_all(dir)?;
     let stem = placed_stem(&path.file_stem().unwrap_or_default().to_string_lossy(), prefix);
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    let dest = (1..)
-        .map(|n| dir.join(if n == 1 { format!("{stem}{ext}") } else { format!("{stem} ({n}){ext}") }))
-        .find(|p| !p.exists() && !new_temp_name(p, path))
-        .unwrap();
+    let named = |n: u32| dir.join(if n == 1 { format!("{stem}{ext}") } else { format!("{stem} ({n}){ext}") });
+    let free = |from: u32| (from..).find(|&n| !named(n).exists() && !new_temp_name(&named(n), path)).unwrap();
+    let (mut n, mut taken) = (free(1), 0);
     let (started, mut tries) = (std::time::Instant::now(), 0);
     loop {
-        match std::fs::rename(path, &dest) {
+        let dest = named(n);
+        let moved = match shift(path, &dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => match copy_then_remove(path, &dest) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+                copied => copied,
+            },
+            moved => moved,
+        };
+        match moved {
             Ok(()) => {
                 if tries > 0 {
                     crate::log::write(&format!("Moved a clip after {tries} retries ({} ms): {}", started.elapsed().as_millis(), dest.display()));
                 }
                 return Ok(dest);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => return copy_then_remove(path, &dest).map(|()| dest),
+            // Taken meanwhile: the next free name. A few times at most, should names keep being taken.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && taken < 10 => {
+                taken += 1;
+                n = free(n + 1);
+            }
             Err(e) => match move_retry_wait(tries) {
                 Some(wait) => {
                     tries += 1;
@@ -278,6 +300,32 @@ pub fn move_into(path: &Path, dir: &Path, prefix: &str) -> std::io::Result<PathB
     }
 }
 
+/// Renames `from` to `to`, but unlike std's never over a file that's there by now: that's an
+/// `AlreadyExists` error, and both stay.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::HSTRING;
+    // Past 260 characters Windows only takes a path written its long way, as std does by itself.
+    let long = |p: &Path| -> std::io::Result<HSTRING> {
+        let text = std::path::absolute(p)?.display().to_string();
+        Ok(HSTRING::from(match text.strip_prefix(r"\\") {
+            _ if text.encode_utf16().count() < 248 => text,
+            Some(rest) if rest.starts_with(r"?\") || rest.starts_with(r".\") => text,
+            Some(rest) => format!(r"\\?\UNC\{rest}"),
+            None => format!(r"\\?\{text}"),
+        }))
+    };
+    // No MOVEFILE_REPLACE_EXISTING. The code Windows gave is in the low half of the HRESULT.
+    unsafe { MoveFileExW(&long(from)?, &long(to)?, MOVE_FILE_FLAGS(0)) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+}
+
+/// Marks `file` read-only, or takes that off.
+fn set_read_only(file: &Path, on: bool) -> std::io::Result<()> {
+    let mut p = std::fs::metadata(file)?.permissions();
+    p.set_readonly(on);
+    std::fs::set_permissions(file, p)
+}
+
 /// How long `move_into` waits before its retry after `tries` retries: 50, 100, 200 ms, then 500 ms
 /// each, so a clip OBS lets go of quickly moves at once; None once about 5 s are used up.
 fn move_retry_wait(tries: u32) -> Option<std::time::Duration> {
@@ -287,17 +335,43 @@ fn move_retry_wait(tries: u32) -> Option<std::time::Duration> {
     (waited + wait(tries) <= 5_000).then(|| std::time::Duration::from_millis(wait(tries)))
 }
 
-/// Copies `path` to `dest` through a ".part" file, so a copy cut short never looks like the clip,
-/// and checks the size.
-fn copy_checked(path: &Path, dest: &Path) -> std::io::Result<()> {
+/// Has Windows write all of `file` to its disk, past every cache, so a power cut can't take it back.
+/// An error if that can't be done or told: then whatever it replaces must stay.
+pub(crate) fn flush(file: &Path) -> std::io::Result<()> {
+    std::fs::File::options().write(true).open(file)?.sync_all()
+}
+
+/// Copies `path` to `dest` through a ".part" file, so a copy cut short never looks like the clip.
+/// It gets its name only once `flush` says it's on the disk and it reads back as the clip: the same
+/// size, start and end (`fingerprint`). A drive that can't flush (some NAS) is an error like any
+/// other, as the caller removes the original next. A file that got the name `dest` meanwhile stays
+/// (`move_new`). A read-only clip's copy is read-only too, but only once it's done, as it couldn't be
+/// flushed before.
+fn copy_checked(path: &Path, dest: &Path, flush: impl Fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    // Told before a big clip is copied for nothing.
+    let clip = std::fs::metadata(path)?;
+    let (size, read_only) = (clip.len(), clip.permissions().readonly());
+    if dest.parent().and_then(|d| free_space(&d.to_string_lossy())).is_some_and(|free| free < size) {
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
     let part = PathBuf::from(format!("{}{COPY_PART}", dest.display()));
     let copied = (|| {
-        let size = std::fs::metadata(path)?.len();
         std::fs::copy(path, &part)?;
-        if std::fs::metadata(&part)?.len() != size {
-            return Err(std::io::Error::other("the copy came out a different size"));
+        if read_only {
+            set_read_only(&part, false)?;
         }
-        std::fs::rename(&part, dest)
+        // "Incorrect function", "not supported" and "not implemented": this drive never can.
+        flush(&part).map_err(|e| if matches!(e.raw_os_error(), Some(1 | 50 | 120)) { std::io::ErrorKind::Unsupported.into() } else { e })?;
+        let print = fingerprint(path);
+        if print.is_none() || fingerprint(&part) != print {
+            return Err(std::io::Error::other("the copy came out different"));
+        }
+        move_new(&part, dest)?;
+        if read_only {
+            // The clip is safe either way.
+            let _ = set_read_only(dest, true);
+        }
+        Ok(())
     })();
     if copied.is_err() {
         let _ = std::fs::remove_file(&part);
@@ -307,10 +381,17 @@ fn copy_checked(path: &Path, dest: &Path) -> std::io::Result<()> {
 
 /// `copy_checked`, then removes `path`. If `path` can't be removed, the copy goes instead.
 fn copy_then_remove(path: &Path, dest: &Path) -> std::io::Result<()> {
-    copy_checked(path, dest)?;
+    let read_only = std::fs::metadata(path)?.permissions().readonly();
+    copy_checked(path, dest, flush)?;
+    // Windows may not remove a read-only file.
+    let _ = read_only.then(|| set_read_only(path, false));
     if let Err(e) = std::fs::remove_file(path)
         && path.exists()
     {
+        if read_only {
+            let _ = set_read_only(dest, false);
+            let _ = set_read_only(path, true);
+        }
         let _ = std::fs::remove_file(dest);
         return Err(e);
     }
@@ -319,40 +400,23 @@ fn copy_then_remove(path: &Path, dest: &Path) -> std::io::Result<()> {
 
 /// Carries a clip's star, tags, note, fingerprint and share link to where it went (renamed or
 /// archived), or with `new` None (recycled) drops its star, tags, note and fingerprint; the share
-/// link stays, to be deleted. Saves whatever changed (see `carry`). The fingerprints are read and
-/// saved under the stores' lock, so a thread editing them at the same time loses nothing.
-/// `renamed`: the user just renamed it to `new`, a name no file had (see `carry`).
-pub fn moved(favs: &mut std::collections::BTreeSet<String>, tags: &mut Tags, notes: &mut Notes, old: &Path, new: Option<&Path>, renamed: bool) {
-    {
-        let _guard = STORES.lock();
-        let mut prints = read_prints(&prints_file());
-        let changed = carry(favs, tags, notes, &mut prints, old, new, renamed);
-        save_carried(favs, tags, notes, &prints, changed);
-    }
+/// link stays, to be deleted. `renamed`: the user just renamed it to `new`, a name no file had (see
+/// `carry`). `quick` doesn't wait for a held file: for the window, and for the archive and cleanup
+/// threads, as the window would wait for them meanwhile. It's saved again later (`save_waiting`).
+/// False if the stars, tags or notes couldn't be saved yet.
+pub fn moved(old: &Path, new: Option<&Path>, renamed: bool, quick: bool) -> bool {
+    let saved = book().moved(old, new, renamed, quick);
     if let Some(new) = new {
-        crate::upload::renamed(old, new);
+        crate::upload::renamed(old, new, quick);
     }
-}
-
-/// `moved` for the archive and auto-cleanup threads: on the stores as they are on disk, read,
-/// changed and saved under one lock, so a star or tag the window saves meanwhile isn't lost.
-pub fn moved_on_disk(old: &Path, new: Option<&Path>) {
-    {
-        let _guard = STORES.lock();
-        let (mut favs, mut tags, mut notes, mut prints) = (favorites(), self::tags(), self::notes(), read_prints(&prints_file()));
-        let changed = carry(&mut favs, &mut tags, &mut notes, &mut prints, old, new, false);
-        save_carried(&favs, &tags, &notes, &prints, changed);
-    }
-    if let Some(new) = new {
-        crate::upload::renamed(old, new);
-    }
+    saved
 }
 
 /// What `moved` does to the stars, tags, notes and fingerprints, in memory: what's filed under
 /// `old` goes under `new`, or is dropped (`new` None). Anything already filed under the new path
 /// is dropped first: it was a clip deleted outside the app, and the clip that has that name now
 /// isn't the same one. With nothing filed under `old` nothing changes, so a move reported twice
-/// (the archive thread and the window both report it) keeps what the first report carried. A
+/// (the archive thread, and a scan that found the clip there) keeps what the first report carried. A
 /// rename by the user (`renamed`) is reported once, to a name no file had, so what's under the new
 /// path goes even then. Says which of the four changed.
 fn carry(favs: &mut std::collections::BTreeSet<String>, tags: &mut Tags, notes: &mut Notes, prints: &mut Prints, old: &Path, new: Option<&Path>, renamed: bool) -> [bool; 4] {
@@ -379,22 +443,6 @@ fn carry(favs: &mut std::collections::BTreeSet<String>, tags: &mut Tags, notes: 
     [f, t, n, p]
 }
 
-/// Saves the stores `carry` changed. The caller holds the stores' lock.
-fn save_carried(favs: &std::collections::BTreeSet<String>, tags: &Tags, notes: &Notes, prints: &Prints, [f, t, n, p]: [bool; 4]) {
-    if f {
-        save_unlocked(&favorites_file(), favs);
-    }
-    if t {
-        save_unlocked(&tags_file(), tags);
-    }
-    if n {
-        save_unlocked(&notes_file(), notes);
-    }
-    if p {
-        save_unlocked(&prints_file(), prints);
-    }
-}
-
 /// Local "2026-11-06 20-58-10", for screenshot names.
 pub fn stamp(t: SystemTime) -> String {
     let (y, m, d, h, mi, s) = local_full(t).unwrap_or_default();
@@ -411,7 +459,7 @@ pub fn recycle(path: &Path) -> anyhow::Result<()> {
 /// is only moved when its drive surely has a Recycle Bin that takes it. Anything else (no bin, too
 /// small, or it couldn't be told) is left alone, saying why, as Windows might delete it for good.
 /// The bin is judged where the file really is (`final_path`), and only when that's on the drive
-/// its path shows (see `follow_refuses`).
+/// its path shows (see `follow_refuses`). A bin that's only too full for it now is a `BinFull` error.
 pub fn recycle_unasked(path: &Path) -> anyhow::Result<()> {
     let size = std::fs::metadata(path)?.len();
     let typed = path.display().to_string();
@@ -424,7 +472,43 @@ pub fn recycle_unasked(path: &Path) -> anyhow::Result<()> {
     if let Some(why) = why {
         anyhow::bail!("{why}, so Windows might delete it for good");
     }
+    anyhow::ensure!(real.is_some_and(|real| size <= bin_room(bin_on(Path::new(&real)), 0)), BinFull);
     shell_recycle(path, false)
+}
+
+/// The Recycle Bin on a clip's drive takes clips like it, but has no room for it now.
+#[derive(Debug)]
+struct BinFull;
+
+impl std::fmt::Display for BinFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the Recycle Bin on its drive is too full for it, so Windows might delete older things in it for good")
+    }
+}
+
+impl std::error::Error for BinFull {}
+
+/// The Recycle Bin a clip at `path` would go to, by its drive's top folder, for `bin_room`. None if
+/// it can't be told (`recycle_unasked` then says why).
+fn bin_of(path: &Path) -> Option<(String, Bin)> {
+    let real = final_path(&path.display().to_string())?;
+    Some((fold(&volume_root(Path::new(&real))?), bin_on(Path::new(&real))))
+}
+
+/// How much more the Recycle Bin on `folder`'s drive takes before Windows would drop older things
+/// from it for good, for auto-cleanup's preview. None if it can't be told. Not for the UI thread:
+/// Windows counts what's in it.
+pub fn room_in_bin(folder: &str) -> Option<u64> {
+    let (_, bin) = bin_of(Path::new(folder))?;
+    bin_refuses(bin, 0).is_none().then(|| bin_room(bin, 0))
+}
+
+/// How much more the Recycle Bin takes before Windows would drop the oldest things in it for good.
+/// `at_least`: what it holds by the caller's own count, as Windows' may lag behind. A hundredth of
+/// it stays free, as Windows counts whole disk blocks; an empty one has nothing to drop.
+fn bin_room(bin: Bin, at_least: u64) -> u64 {
+    let (max, used) = (bin.max.or(bin.share).unwrap_or(0), bin.used.max(at_least));
+    if used == 0 { max } else { (max - max / 100).saturating_sub(used) }
 }
 
 /// Why auto-cleanup can't trust the Recycle Bin of the drive `typed` shows, given where the file
@@ -466,6 +550,7 @@ fn volume_root(path: &Path) -> Option<String> {
 /// Moves `path` to the Recycle Bin without asking; with `nuke_warning`, Windows asks before
 /// deleting it for good when the bin can't take it (without, it does that silently).
 fn shell_recycle(path: &Path, nuke_warning: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(!cfg!(test) || path.starts_with(std::env::temp_dir()), "tests only recycle their own files");
     use windows::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW};
     // The list of paths ends with an extra NUL.
     let from: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0, 0]).collect();
@@ -508,6 +593,8 @@ pub(crate) struct Bin {
     pub max: Option<u64>,
     /// 5% of the drive, for when no size was ever set (Windows' own default is at least that).
     pub share: Option<u64>,
+    /// What's in the bin now, in bytes.
+    pub used: u64,
 }
 
 /// Why auto-cleanup can't be sure a file of `size` bytes would go to the Recycle Bin, or None if
@@ -544,7 +631,7 @@ fn bin_on(path: &Path) -> Bin {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
     use windows::core::HSTRING;
-    let mut bin = Bin { drive: Drive::Other, volume: false, answers: false, policy_off: false, nuke: false, max: None, share: None };
+    let mut bin = Bin { drive: Drive::Other, volume: false, answers: false, policy_off: false, nuke: false, max: None, share: None, used: 0 };
     let Some(root) = volume_root(path) else { return bin };
     let root = &HSTRING::from(root);
     bin.drive = match unsafe { GetDriveTypeW(root) } {
@@ -565,6 +652,7 @@ fn bin_on(path: &Path) -> Bin {
     bin.volume = guid.is_some();
     let mut info = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
     bin.answers = unsafe { SHQueryRecycleBinW(root, &mut info) }.is_ok();
+    bin.used = info.i64Size.max(0) as u64;
     let key = guid.map(|g| format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{g}"));
     let setting = |value: &str| key.as_deref().and_then(|k| reg_dword(HKEY_CURRENT_USER, k, value));
     bin.nuke = setting("NukeOnDelete") == Some(1);
@@ -583,48 +671,179 @@ fn reg_dword(root: windows::Win32::System::Registry::HKEY, key: &str, value: &st
     r.is_ok().then_some(data)
 }
 
-/// Stars, tags, notes and fingerprints: read from the file, or from its backup when the file is
-/// missing or can't be read.
-pub(crate) fn load_json<T: serde::de::DeserializeOwned + Default>(file: &Path) -> T {
-    let read = |f: &Path| std::fs::read_to_string(f).ok().and_then(|s| serde_json::from_str(&s).ok());
-    read(file).or_else(|| read(&file.with_extension("json.bak"))).unwrap_or_default()
+/// Why a store in the settings folder (the stars, tags, notes, share links...) couldn't be read
+/// though it's there. Nothing is saved over it, and nothing is taken for unstarred, meanwhile.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Unread {
+    file: String,
+    why: String,
+    /// It reads, but isn't what the app saves in it, and there's no backup to go by. Otherwise
+    /// another program holds it, and it may read again any moment.
+    damaged: bool,
+}
+
+impl Unread {
+    /// It stays unread until the user does something about it.
+    pub fn is_damaged(&self) -> bool {
+        self.damaged
+    }
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let Self { file, why, damaged } = self;
+        if *damaged {
+            write!(f, "{file} in the settings folder is damaged and has no backup ({why}). Put a good copy of it back, or delete it to start over")
+        } else {
+            write!(f, "{file} in the settings folder can't be read ({why}). The app keeps trying")
+        }
+    }
+}
+
+/// How often a read is tried before the file counts as held: antivirus or a backup tool can hold
+/// it for a moment.
+const READ_TRIES: u32 = 6;
+
+/// The stores last read from their backup (`read_tries`), until they're saved or read whole again:
+/// what changed in the last day may be missing from them. Auto-cleanup goes by `held`, which lasts.
+static FROM_BACKUP: Mutex<std::collections::BTreeSet<PathBuf>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn from_backup(file: &Path) -> bool {
+    FROM_BACKUP.lock().unwrap().contains(file)
+}
+
+/// `from_backup`, and forgets it: for a file read in place of another (`Kept::late`).
+pub(crate) fn was_backup(file: &Path) -> bool {
+    FROM_BACKUP.lock().unwrap().remove(file)
+}
+
+/// What's in `store` misses the newest changes, as what a close kept beside it was damaged: the same
+/// as if it came from its backup, so the window says so and the stars and lost clips are `held`.
+pub(crate) fn newest_missing(store: &Path) {
+    FROM_BACKUP.lock().unwrap().insert(store.to_path_buf());
+    if store.file_name().is_some_and(|n| n == "favorites.json" || n == "lost.json") {
+        hold_from_backup(store);
+    }
+}
+
+/// Holds auto-cleanup as `store` (the stars or the lost clips) came from a backup.
+fn hold_from_backup(store: &Path) {
+    if with_held(|held| held.insert(store.to_path_buf())) {
+        // If it can't be saved now, `HELD` has it, and the next cleanup pass tries again.
+        let _ = held(store);
+    }
+}
+
+/// The stores last read from their backup, by file name, for the window to tell at start.
+pub fn backups_used() -> Vec<String> {
+    FROM_BACKUP.lock().unwrap().iter().filter(|f| **f != holds_file()).filter_map(|f| Some(f.file_name()?.to_string_lossy().into_owned())).collect()
+}
+
+/// Stars, tags, notes and the other stores: read from the file, or from its backup when the file
+/// is missing or damaged. Only no file (and no backup) is empty: one that's there but can't be
+/// read is an error, so it's never taken for empty and saved over.
+pub(crate) fn read_store<T: serde::de::DeserializeOwned + Default>(file: &Path) -> Result<T, Unread> {
+    read_tries(file, READ_TRIES)
+}
+
+/// `read_store`, trying a held file `tries` times, 0.2 s apart.
+pub(crate) fn read_tries<T: serde::de::DeserializeOwned + Default>(file: &Path, tries: u32) -> Result<T, Unread> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let read = |f: &Path| {
+        for left in (0..tries).rev() {
+            match std::fs::read(f) {
+                Ok(b) => return Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) if left > 0 => std::thread::sleep(std::time::Duration::from_millis(200)),
+                Err(e) => return Err(Unread { file: name.to_string(), why: e.to_string(), damaged: false }),
+            }
+        }
+        Ok(None)
+    };
+    // Editors may add a UTF-8 byte-order mark when the file is hand-edited.
+    let parse = |b: &[u8]| serde_json::from_slice::<T>(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b));
+    let damage = match read(file)?.map(|b| parse(&b)) {
+        Some(Ok(value)) => {
+            FROM_BACKUP.lock().unwrap().remove(file);
+            return Ok(value);
+        }
+        Some(Err(e)) => Some(e.to_string()),
+        None => None,
+    };
+    match (read(&file.with_extension("json.bak"))?.and_then(|b| parse(&b).ok()), damage) {
+        (Some(value), damage) => {
+            if FROM_BACKUP.lock().unwrap().insert(file.to_path_buf()) {
+                // Kept to be put back by hand: the next save replaces it.
+                let kept = if damage.is_some() && let Some(bad) = crate::config::keep_bad(file) { format!("; the damaged one is kept as {}", bad.file_name().unwrap_or_default().to_string_lossy()) } else { String::new() };
+                crate::log::write(&format!("{name} {}, so its backup is used{kept}. What changed since the backup may be missing.", damage.map_or("is missing".into(), |e| format!("is damaged ({e})"))));
+            }
+            Ok(value)
+        }
+        (None, None) => Ok(T::default()),
+        (None, Some(why)) => Err(Unread { file: name.to_string(), why, damaged: true }),
+    }
+}
+
+/// `read_tries` for what the app can work out again (the fingerprints, the folder last filed
+/// against): damaged with no backup, it starts empty instead of staying unread for good.
+fn read_or_new<T: serde::de::DeserializeOwned + Default>(file: &Path, tries: u32) -> Result<T, Unread> {
+    read_tries(file, tries).or_else(|e| {
+        if !e.damaged {
+            return Err(e);
+        }
+        crate::log::write(&format!("{} is damaged ({}) and has no backup, so it starts empty.", e.file, e.why));
+        Ok(T::default())
+    })
 }
 
 
-/// Held across a read, change and save of the stars, tags, notes, fingerprints and lost clips
-/// (`edit_store`, `moved`), and by every save of them, so one never lands in the middle of another's
-/// edit. write_json's own lock only covers one write.
+/// Held across a read, change and save of a store that isn't kept in memory (`edit_store`; the
+/// fingerprints also in `Book::moved`), so one never lands in the middle of another's edit.
+/// write_json's own lock only covers one write.
 static STORES: Mutex<()> = Mutex::new(());
 
 /// `write_json`, logging a failure, under the stores' lock. False if it failed.
 pub(crate) fn save_json<T: serde::Serialize + serde::de::DeserializeOwned>(file: &Path, value: &T) -> bool {
     let _guard = STORES.lock();
-    save_unlocked(file, value)
+    save_unlocked(file, value, false)
 }
 
 /// Reads the store in `file` with `read`, lets `change` edit it and saves it if `change` says it
 /// changed, all under the stores' lock: the window and the archive, cleanup and scan threads can
 /// edit one at once without losing each other's changes. `change` must not save a store itself.
-/// False if the save failed.
-pub(crate) fn edit_store<T: serde::Serialize + serde::de::DeserializeOwned>(file: &Path, read: impl FnOnce(&Path) -> T, change: impl FnOnce(&mut T) -> bool) -> bool {
+/// False if the save failed, or if the store couldn't be read: then it's left as it is.
+pub(crate) fn edit_store<T: serde::Serialize + serde::de::DeserializeOwned>(file: &Path, read: impl FnOnce(&Path) -> Result<T, Unread>, change: impl FnOnce(&mut T) -> bool) -> bool {
     let _guard = STORES.lock();
-    let mut value = read(file);
-    !change(&mut value) || save_unlocked(file, &value)
+    let mut value = match read(file) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log::write(&format!("Not changed: {e}."));
+            return false;
+        }
+    };
+    !change(&mut value) || save_unlocked(file, &value, false)
 }
 
-/// `save_json` for a caller already holding the stores' lock.
-fn save_unlocked<T: serde::Serialize + serde::de::DeserializeOwned>(file: &Path, value: &T) -> bool {
-    let saved = write_json(file, value);
+/// `save_json` for a caller already holding the stores' lock, or the store's own (`Kept`, the holds).
+/// `quick` as for `write_by`.
+pub(crate) fn save_unlocked<T: serde::Serialize + serde::de::DeserializeOwned>(file: &Path, value: &T, quick: bool) -> bool {
+    let saved = write_by(file, value, quick);
     if let Err(e) = &saved {
         crate::log::write(&format!("Couldn't save {}: {e}", file.display()));
+    } else {
+        FROM_BACKUP.lock().unwrap().remove(file);
     }
     saved.is_ok()
 }
 
 /// Every file in the settings folder saved through `write_json` (config.rs, the stores here and
 /// upload.rs), so `tidy` knows which `.json.tmp` files a save cut short left (`tmp_of`). A new one
-/// saved that way must be added here, or its leftover is never tidied.
-pub(crate) const STORE_FILES: [&str; 8] = ["config.json", "favorites.json", "tags.json", "notes.json", "fingerprints.json", "lost.json", "filed.json", "uploads.json"];
+/// saved that way must be added here, or its leftover is never tidied. The `.late.json` ones are what
+/// a close keeps beside a held file (`Kept::close`).
+pub(crate) const STORE_FILES: [&str; 16] = [
+    "config.json", "favorites.json", "tags.json", "notes.json", "fingerprints.json", "lost.json", "filed.json", "uploads.json", "uploads-moved.json", "recycled.json", "holds.json",
+    "favorites.late.json", "tags.late.json", "notes.late.json", "lost.late.json", "uploads.late.json",
+];
 
 /// The new file `write_json` writes before it takes `file`'s place.
 pub(crate) fn tmp_of(file: &Path) -> PathBuf {
@@ -638,6 +857,12 @@ pub(crate) fn tmp_of(file: &Path) -> PathBuf {
 /// is what the backup is there to come back from, so it never takes its place.
 /// A new file in the settings folder saved through here goes in `STORE_FILES`.
 pub(crate) fn write_json<T: serde::Serialize + serde::de::DeserializeOwned>(file: &Path, value: &T) -> std::io::Result<()> {
+    write_by(file, value, false)
+}
+
+/// `write_json`. When something holds the file it waits up to a second for it, or with `quick` (the
+/// window, which would stand still) a few hundredths of one.
+fn write_by<T: serde::Serialize + serde::de::DeserializeOwned>(file: &Path, value: &T, quick: bool) -> std::io::Result<()> {
     use std::io::Write;
     // The window, the archive and the cleanup threads can save at once: one at a time.
     static LOCK: Mutex<()> = Mutex::new(());
@@ -662,10 +887,11 @@ pub(crate) fn write_json<T: serde::Serialize + serde::de::DeserializeOwned>(file
         let _ = std::fs::File::options().write(true).open(&bak).and_then(|f| f.set_modified(std::time::SystemTime::now()));
     }
     // Antivirus or a reader can hold the file for a moment.
-    for tries in 0.. {
+    let (tries, wait) = if quick { (2, 20) } else { (5, 200) };
+    for tried in 0.. {
         match std::fs::rename(&tmp, file) {
             Ok(()) => break,
-            Err(_) if tries < 5 => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Err(_) if tried < tries => std::thread::sleep(std::time::Duration::from_millis(wait)),
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e);
@@ -676,45 +902,291 @@ pub(crate) fn write_json<T: serde::Serialize + serde::de::DeserializeOwned>(file
 }
 
 fn favorites_file() -> PathBuf {
-    if cfg!(test) { std::env::temp_dir().join("instant-replay-favorites-test.json") } else { crate::config::dir().join("favorites.json") }
+    crate::config::dir().join("favorites.json")
 }
 
-/// Starred clips, by path.
-pub fn favorites() -> std::collections::BTreeSet<String> {
-    read_favorites(&favorites_file())
+/// The stars, tags, notes and lost clips.
+pub type Marks = (std::collections::BTreeSet<String>, Tags, Notes, std::collections::BTreeSet<String>);
+
+/// `Marks` as they were read, each or why it couldn't be.
+pub type MarksRead = (Result<std::collections::BTreeSet<String>, Unread>, Result<Tags, Unread>, Result<Notes, Unread>, Result<std::collections::BTreeSet<String>, Unread>);
+
+/// The marks for a change to make (`Book::change`).
+pub struct Edit<'a> {
+    pub favs: &'a mut std::collections::BTreeSet<String>,
+    pub tags: &'a mut Tags,
+    pub notes: &'a mut Notes,
+    pub lost: &'a mut std::collections::BTreeSet<String>,
 }
 
-/// Read with the paths in one form (see `tidy_keys`); the next save writes them that way.
-fn read_favorites(file: &Path) -> std::collections::BTreeSet<String> {
-    let favs: std::collections::BTreeSet<String> = load_json(file);
-    tidy_keys(favs.into_iter().map(|k| (k, ())).collect(), |_, ()| {}).into_keys().collect()
+/// The one owner of the stars, tags, notes and lost clips, from when they're read until the app has
+/// closed. The window shows a copy; it and the archive and cleanup threads change them only here, and
+/// only here are they saved.
+pub struct Book {
+    favs: Kept<std::collections::BTreeSet<String>>,
+    tags: Kept<Tags>,
+    notes: Kept<Notes>,
+    lost: Kept<std::collections::BTreeSet<String>>,
+    /// The fingerprints' file: they follow a clip too, but can be worked out again.
+    prints: PathBuf,
 }
 
-pub fn save_favorites(favs: &std::collections::BTreeSet<String>) -> bool {
-    save_json(&favorites_file(), favs)
+/// This PC's marks.
+#[cfg(not(test))]
+pub fn book() -> &'static Book {
+    static BOOK: std::sync::LazyLock<Book> = std::sync::LazyLock::new(|| Book::new([favorites_file(), tags_file(), notes_file(), lost_file(), prints_file()]));
+    &BOOK
+}
+
+/// Each test's own, read with nothing in it.
+#[cfg(test)]
+pub fn book() -> &'static Book {
+    thread_local!(static BOOK: &'static Book = {
+        let book = Book::new([favorites_file(), tags_file(), notes_file(), lost_file(), prints_file()]);
+        book.made_up(Default::default());
+        Box::leak(Box::new(book))
+    });
+    BOOK.with(|book| *book)
+}
+
+impl Book {
+    fn new([favs, tags, notes, lost, prints]: [PathBuf; 5]) -> Book {
+        Book { favs: Kept::new(favs, read_favorites), tags: Kept::new(tags, read_tags), notes: Kept::new(notes, read_notes), lost: Kept::new(lost, read_favorites), prints }
+    }
+
+    /// The marks, reading the ones that weren't yet, side by side, so held files take a second in
+    /// all, not each.
+    pub fn load(&self) -> MarksRead {
+        std::thread::scope(|s| {
+            let (favs, tags, notes) = (s.spawn(|| self.favs.load()), s.spawn(|| self.tags.load()), s.spawn(|| self.notes.load()));
+            let lost = self.lost.load();
+            (favs.join().unwrap(), tags.join().unwrap(), notes.join().unwrap(), lost)
+        })
+    }
+
+    /// The marks now; None while any was never read.
+    pub fn marks(&self) -> Option<Marks> {
+        Some((self.favs.get()?, self.tags.get()?, self.notes.get()?, self.lost.get()?))
+    }
+
+    /// Makes `change` in memory. None, with nothing changed, while any was never read.
+    fn edit<R>(&self, change: impl FnOnce(Edit) -> R) -> Option<R> {
+        self.favs.change(|favs| self.tags.change(|tags| self.notes.change(|notes| self.lost.change(|lost| change(Edit { favs, tags, notes, lost }))))).flatten().flatten().flatten()
+    }
+
+    /// Makes `change` and saves what it changed. `quick` for the window, which doesn't wait for a held
+    /// file. False if some couldn't be saved yet, or were never read, and so weren't changed.
+    pub fn change(&self, quick: bool, change: impl FnOnce(Edit)) -> bool {
+        self.edit(change).is_some() & self.save(quick)
+    }
+
+    /// Saves what isn't saved yet, `quick` as for `write_by`. False if some couldn't be.
+    pub fn save(&self, quick: bool) -> bool {
+        ![self.favs.save(quick), self.tags.save(quick), self.notes.save(quick), self.lost.save(quick)].contains(&false)
+    }
+
+    /// Writes the stars and lost clips again, changed or not: they came from a backup, or there's no
+    /// file yet.
+    pub fn save_stars_again(&self, quick: bool) -> bool {
+        self.favs.save_again();
+        self.lost.save_again();
+        self.save(quick)
+    }
+
+    pub fn unsaved(&self) -> bool {
+        self.favs.unsaved() || self.tags.unsaved() || self.notes.unsaved() || self.lost.unsaved()
+    }
+
+    /// `moved`, but for the share link. While the marks were never read only a recycled clip comes
+    /// here (nothing is renamed or archived), and what it had stays filed under its path: it's its own
+    /// again when it's restored from the Recycle Bin. Fingerprints that are held aren't waited for with `quick`: a marked clip gets a new one
+    /// at the next scan (`refind`).
+    fn moved(&self, old: &Path, new: Option<&Path>, renamed: bool, quick: bool) -> bool {
+        {
+            let _guard = STORES.lock();
+            let prints = read_or_new::<Prints>(&self.prints, if quick { 1 } else { READ_TRIES });
+            let read = prints.is_ok();
+            let mut prints = tidy_keys(prints.unwrap_or_default(), |_, _| {});
+            if self.edit(|m| carry(m.favs, m.tags, m.notes, &mut prints, old, new, renamed)).is_some_and(|[.., p]| p) && read {
+                save_unlocked(&self.prints, &prints, quick);
+            }
+        }
+        self.save(quick)
+    }
+
+    /// The clips folder changed: carries the marks and fingerprints `moves` says (old key, new key),
+    /// and saves them all. False if any couldn't be read or saved.
+    fn rekey(&self, moves: &[(String, String)]) -> bool {
+        let saved = self.change(false, |m| {
+            let mut f: std::collections::BTreeMap<String, ()> = std::mem::take(m.favs).into_iter().map(|k| (k, ())).collect();
+            rekey_map(&mut f, moves, |_, ()| {});
+            *m.favs = f.into_keys().collect();
+            rekey_map(m.tags, moves, |a, b| a.extend(b));
+            rekey_map(m.notes, moves, |_, _| {});
+        });
+        edit_store(&self.prints, read_prints, |p| rekey_map(p, moves, |_, _| {})) && saved
+    }
+
+    /// The stars for auto-cleanup, or why it can't go by them: they can't be read, or they're from a
+    /// backup (`held`).
+    fn sure_stars(&self) -> Result<std::collections::BTreeSet<String>, String> {
+        let favs = self.favs.load().map_err(|e| e.to_string())?;
+        if held(&self.favs.file).map_err(|e| e.to_string())? {
+            return Err("the stars were put back from a backup, so the newest may be missing; it goes on once you star or unstar a clip, or say so in General > Storage".into());
+        }
+        Ok(favs)
+    }
+
+    /// The last save, as the app closes (`Kept::close`).
+    fn close(&self) {
+        self.favs.close();
+        self.lost.close();
+        self.tags.close();
+        self.notes.close();
+    }
+
+    /// As if read from their files.
+    #[cfg(test)]
+    pub fn made_up(&self, (favs, tags, notes, lost): Marks) {
+        self.favs.made_up(favs);
+        self.tags.made_up(tags);
+        self.notes.made_up(notes);
+        self.lost.made_up(lost);
+    }
+}
+
+/// As the app closes: the marks and share links that couldn't be saved yet are tried a last time, and
+/// kept beside their files if those are held.
+pub fn last_save() {
+    book().close();
+    crate::upload::close();
+}
+
+/// What keeps auto-cleanup and the archive waiting, also after a restart, kept in holds.json.
+#[derive(Clone, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Holds {
+    /// The stores (the stars, the lost clips) that came back from a backup, by file name, until the
+    /// user has seen to it: what's in them may miss the newest.
+    backups: std::collections::BTreeSet<String>,
+    /// The PC's clock when it was last looked at and how long it still has to go on steadily
+    /// (`Clock`), both in seconds.
+    clock: Option<(u64, u64)>,
+}
+
+fn holds_file() -> PathBuf {
+    crate::config::dir().join("holds.json")
+}
+
+/// The stores held (`Holds::backups`), as last read or changed: the window goes by this, as it can't
+/// read a file each time it draws. One from a backup that couldn't be put in the file yet is in here
+/// all the same (`read_favorites`).
+/// Used through `with_held`.
+#[cfg(not(test))]
+static HELD: Mutex<std::collections::BTreeSet<PathBuf>> = Mutex::new(std::collections::BTreeSet::new());
+// Each test's own: they share the stars' file, and a hold shows on every Storage page.
+#[cfg(test)]
+thread_local!(static HELD: Mutex<std::collections::BTreeSet<PathBuf>> = const { Mutex::new(std::collections::BTreeSet::new()) });
+
+fn with_held<R>(look: impl FnOnce(&mut std::collections::BTreeSet<PathBuf>) -> R) -> R {
+    #[cfg(not(test))]
+    return look(&mut HELD.lock().unwrap());
+    #[cfg(test)]
+    HELD.with(|held| look(&mut held.lock().unwrap()))
+}
+
+/// Reads the holds in `file`, lets `change` edit them and saves them if they changed; one at a time.
+/// `quick` as for `write_by`. A damaged file may have held anything in it, so then all of it holds: the
+/// stars, the lost clips, and the clock for its whole hour.
+fn edit_holds<R>(file: &Path, quick: bool, change: impl FnOnce(&mut Holds) -> R) -> Result<R, Unread> {
+    // Taken after STORES by whoever holds both.
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock();
+    let (before, damaged) = match read_tries::<Holds>(file, if quick { 1 } else { READ_TRIES }) {
+        Ok(holds) => (holds, from_backup(file)),
+        Err(e) if e.damaged => (Holds::default(), true),
+        Err(e) => return Err(e),
+    };
+    let mut holds = before.clone();
+    if damaged {
+        holds.backups.extend(["favorites.json", "lost.json"].map(String::from));
+        holds.clock = Some((since_epoch(SystemTime::now()), Clock::STEADY.as_secs()));
+    }
+    let out = change(&mut holds);
+    if (damaged || holds != before) && !save_unlocked(file, &holds, quick) {
+        return Err(Unread { file: "holds.json".into(), why: "it couldn't be saved".into(), damaged: false });
+    }
+    Ok(out)
+}
+
+/// Lets `change` edit whether `store` is held, in its folder's holds file and then, once that's saved,
+/// in `HELD`. Whether it is.
+fn edit_hold(store: &Path, quick: bool, change: impl FnOnce(bool) -> bool) -> Result<bool, Unread> {
+    let file = store.with_file_name(holds_file().file_name().unwrap_or_default());
+    let name = store.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let on = edit_holds(&file, quick, |holds| {
+        let on = change(with_held(|held| held.contains(store)) || holds.backups.contains(&name));
+        if on { holds.backups.insert(name) } else { holds.backups.remove(&name) };
+        on
+    })?;
+    with_held(|held| if on { held.insert(store.to_path_buf()) } else { held.remove(store) });
+    Ok(on)
+}
+
+/// Whether `store` came back from a backup and the user hasn't seen to it yet, this run or before.
+fn held(store: &Path) -> Result<bool, Unread> {
+    edit_hold(store, false, |on| on)
+}
+
+/// Reads what's held since before, for the window.
+pub fn read_holds() {
+    for store in [favorites_file(), lost_file()] {
+        let _ = held(&store);
+    }
+}
+
+/// Whether auto-cleanup is held as the stars (true) or the lost clips came back from a backup.
+pub fn backup_hold(stars: bool) -> bool {
+    with_held(|held| held.contains(&if stars { favorites_file() } else { lost_file() }))
+}
+
+/// Holds auto-cleanup as if the stars (true) or the lost clips came back from a backup.
+#[cfg(test)]
+pub fn made_up_hold(stars: bool) {
+    with_held(|held| held.insert(if stars { favorites_file() } else { lost_file() }));
+}
+
+/// The user starred or unstarred a clip, or with `all` said the stars are right: `backup_hold` ends.
+/// Only for something the user did: any other save (an archived clip, an import) leaves it. The stars
+/// (and lost clips) must be saved first, or they're still the backup's. False if it couldn't be saved.
+pub fn backup_seen(all: bool) -> bool {
+    [(favorites_file(), true), (lost_file(), all)].iter().filter(|(_, end)| *end).all(|(store, _)| end_hold(store))
+}
+
+fn end_hold(store: &Path) -> bool {
+    // Nearly always there's none, and no file to read for it.
+    !with_held(|held| held.contains(store)) || edit_hold(store, true, |_| false).is_ok()
+}
+
+/// Read with the paths in one form (see `tidy_keys`); the next save writes them that way. Stars (or
+/// lost clips, kept the same way) from a backup are `held` from then on.
+fn read_favorites(file: &Path) -> Result<std::collections::BTreeSet<String>, Unread> {
+    let favs: std::collections::BTreeSet<String> = read_store(file)?;
+    if from_backup(file) {
+        hold_from_backup(file);
+    }
+    Ok(tidy_keys(favs.into_iter().map(|k| (k, ())).collect(), |_, ()| {}).into_keys().collect())
 }
 
 /// Tags ("Aces", "Funny") by clip path.
 pub type Tags = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
 
 fn tags_file() -> PathBuf {
-    if cfg!(test) { std::env::temp_dir().join("instant-replay-tags-test.json") } else { crate::config::dir().join("tags.json") }
+    crate::config::dir().join("tags.json")
 }
 
-pub fn tags() -> Tags {
-    read_tags(&tags_file())
-}
-
-pub fn save_tags(tags: &Tags) -> bool {
-    write_tags(&tags_file(), tags)
-}
-
-fn read_tags(file: &Path) -> Tags {
-    tidy_keys(load_json(file), |a, b| a.extend(b))
-}
-
-fn write_tags(file: &Path, tags: &Tags) -> bool {
-    save_json(file, tags)
+fn read_tags(file: &Path) -> Result<Tags, Unread> {
+    Ok(tidy_keys(read_store(file)?, |a, b| a.extend(b)))
 }
 
 /// Puts `tag` on a clip or takes it off. A new tag that matches one in use but for case takes
@@ -754,24 +1226,12 @@ pub type Notes = std::collections::BTreeMap<String, String>;
 pub const NOTE_MAX: usize = 120;
 
 fn notes_file() -> PathBuf {
-    if cfg!(test) { std::env::temp_dir().join("instant-replay-notes-test.json") } else { crate::config::dir().join("notes.json") }
+    crate::config::dir().join("notes.json")
 }
 
-pub fn notes() -> Notes {
-    read_notes(&notes_file())
-}
-
-pub fn save_notes(notes: &Notes) -> bool {
-    write_notes(&notes_file(), notes)
-}
-
-fn read_notes(file: &Path) -> Notes {
+fn read_notes(file: &Path) -> Result<Notes, Unread> {
     // The same clip written two ways keeps the first note; both are rarely set.
-    tidy_keys(load_json(file), |_, _| {})
-}
-
-fn write_notes(file: &Path, notes: &Notes) -> bool {
-    save_json(file, notes)
+    Ok(tidy_keys(read_store(file)?, |_, _| {}))
 }
 
 /// Sets a clip's note: one line (line breaks become spaces), trimmed, at most NOTE_MAX characters.
@@ -802,15 +1262,15 @@ pub fn move_note(notes: &mut Notes, old: &Path, new: Option<&Path>) -> bool {
 pub type Prints = std::collections::BTreeMap<String, String>;
 
 fn prints_file() -> PathBuf {
-    if cfg!(test) { std::env::temp_dir().join("instant-replay-prints-test.json") } else { crate::config::dir().join("fingerprints.json") }
+    crate::config::dir().join("fingerprints.json")
 }
 
-pub fn prints() -> Prints {
+pub fn prints() -> Result<Prints, Unread> {
     read_prints(&prints_file())
 }
 
-fn read_prints(file: &Path) -> Prints {
-    tidy_keys(load_json(file), |_, _| {})
+fn read_prints(file: &Path) -> Result<Prints, Unread> {
+    Ok(tidy_keys(read_or_new(file, READ_TRIES)?, |_, _| {}))
 }
 
 /// A file's size and a hash of its first and last 64 KB, as "size:hash": quick to work out even
@@ -883,9 +1343,10 @@ pub fn refind(marked: &std::collections::BTreeSet<String>, prints: &mut Prints, 
 
 /// `refind` with the fingerprints file, for the clips folder's scan thread. The new fingerprints
 /// are worked out without holding the stores' lock (reading clips on a NAS can take a while), then
-/// added under it, each only where there's none yet. Returns the moves.
+/// added under it, each only where there's none yet. Returns the moves; none while the
+/// fingerprints can't be read.
 pub fn refind_saved(marked: &std::collections::BTreeSet<String>, scanned: &[&Clip], roots: &[&Path], lost: &std::collections::BTreeSet<String>) -> Vec<(PathBuf, PathBuf)> {
-    let mut prints = prints();
+    let Ok(mut prints) = prints() else { return Vec::new() };
     let had: std::collections::HashSet<String> = prints.keys().cloned().collect();
     let (moves, changed) = refind(marked, &mut prints, scanned, roots, lost);
     if changed {
@@ -1012,47 +1473,17 @@ fn rekey_map<V>(map: &mut std::collections::BTreeMap<String, V>, moves: &[(Strin
     changed
 }
 
-/// `refolder_plan`'s moves for the stars, tags, notes, fingerprints and share links, each saved
-/// once if it changed. False if any of them couldn't be saved.
-pub fn rekey(favs: &mut std::collections::BTreeSet<String>, tags: &mut Tags, notes: &mut Notes, moves: &[(String, String)]) -> bool {
-    if moves.is_empty() {
-        return true;
-    }
-    let saved = rekey_in([&favorites_file(), &tags_file(), &notes_file(), &prints_file()], favs, tags, notes, moves);
-    crate::upload::rekeyed(|links| rekey_map(links, moves, |_, _| {})) && saved
-}
-
-/// `rekey` for the stars, tags, notes and fingerprints saved in `files`, in that order (not the
-/// share links).
-fn rekey_in(files: [&Path; 4], favs: &mut std::collections::BTreeSet<String>, tags: &mut Tags, notes: &mut Notes, moves: &[(String, String)]) -> bool {
-    let mut saved = true;
-    let mut f: std::collections::BTreeMap<String, ()> = favs.iter().map(|k| (k.clone(), ())).collect();
-    if rekey_map(&mut f, moves, |_, ()| {}) {
-        *favs = f.into_keys().collect();
-        saved &= save_json(files[0], favs);
-    }
-    if rekey_map(tags, moves, |a, b| a.extend(b)) {
-        saved &= write_tags(files[1], tags);
-    }
-    if rekey_map(notes, moves, |_, _| {}) {
-        saved &= write_notes(files[2], notes);
-    }
-    edit_store(files[3], read_prints, |p| rekey_map(p, moves, |_, _| {})) && saved
+/// The clips folder changed: files the marks, fingerprints and share links under each old key of
+/// `moves` under its new key, and saves them, waiting for held files. False if any couldn't be.
+pub fn rekey(moves: &[(String, String)]) -> bool {
+    moves.is_empty() || crate::upload::refiled(moves) & book().rekey(moves)
 }
 
 /// Starred, tagged and noted clips that a change of the clips folder couldn't carry over (see
 /// `refolder_plan`), by their old key, until they're found again or the user lets them go. While
 /// any of them is starred, auto-cleanup holds off: it can't tell those clips from the rest.
 fn lost_file() -> PathBuf {
-    if cfg!(test) { std::env::temp_dir().join("instant-replay-lost-test.json") } else { crate::config::dir().join("lost.json") }
-}
-
-pub fn lost() -> std::collections::BTreeSet<String> {
-    read_favorites(&lost_file())
-}
-
-pub fn save_lost(lost: &std::collections::BTreeSet<String>) -> bool {
-    save_json(&lost_file(), lost)
+    crate::config::dir().join("lost.json")
 }
 
 /// The clips folder the stars, tags, notes, fingerprints and share links were last filed against,
@@ -1060,15 +1491,18 @@ pub fn save_lost(lost: &std::collections::BTreeSet<String>) -> bool {
 /// edited by hand or restored from the backup, or a crash before they followed) shows at the next
 /// start as a different one (`refile_at_start`).
 fn filed_file() -> PathBuf {
-    if cfg!(test) { std::env::temp_dir().join("instant-replay-filed-test.json") } else { crate::config::dir().join("filed.json") }
+    #[cfg(test)]
+    return crate::testing::own_file("filed.json");
+    #[cfg(not(test))]
+    crate::config::dir().join("filed.json")
 }
 
-pub fn filed() -> Option<String> {
+pub fn filed() -> Result<Option<String>, Unread> {
     read_filed(&filed_file())
 }
 
-fn read_filed(file: &Path) -> Option<String> {
-    load_json::<Option<String>>(file).filter(|f| !f.trim().is_empty())
+fn read_filed(file: &Path) -> Result<Option<String>, Unread> {
+    Ok(read_or_new::<Option<String>>(file, READ_TRIES)?.filter(|f| !f.trim().is_empty()))
 }
 
 pub fn save_filed(folder: &str) {
@@ -1135,12 +1569,14 @@ pub fn stray_stars(favs: &std::collections::BTreeSet<String>, prints: &Prints, f
 
 /// Once, the first start of a version with lost.json (it's written even when empty, so it marks
 /// the pass done; it also outlives a settings reset, unlike a setting): adds `stray_stars` to
-/// `lost` and saves it, logging the ones that can't be found again.
-pub fn adopt_stray_stars(lost: &mut std::collections::BTreeSet<String>, favs: &std::collections::BTreeSet<String>, folder: &str, archive: &str) {
+/// the lost clips and saves them, logging the ones that can't be found again.
+pub fn adopt_stray_stars(favs: &std::collections::BTreeSet<String>, folder: &str, archive: &str) {
     if lost_file().exists() {
         return;
     }
-    let (strays, unknown) = stray_stars(favs, &prints(), folder, archive);
+    // Can't be read now: the next start does it.
+    let Ok(prints) = prints() else { return };
+    let (strays, unknown) = stray_stars(favs, &prints, folder, archive);
     if !strays.is_empty() {
         crate::log::write(&format!("{} starred clips from an earlier clips folder are looked for; auto-cleanup waits until they're found or let go (General > Storage).", strays.len()));
     }
@@ -1148,8 +1584,8 @@ pub fn adopt_stray_stars(lost: &mut std::collections::BTreeSet<String>, favs: &s
         let some: Vec<&str> = unknown.iter().take(10).map(String::as_str).collect();
         crate::log::write(&format!("{} starred clips from an earlier clips folder can't be looked for (never fingerprinted), so they stay as they are: {}{}", unknown.len(), some.join(", "), if unknown.len() > some.len() { ", ..." } else { "" }));
     }
-    lost.extend(strays);
-    save_lost(lost);
+    book().edit(|m| m.lost.extend(strays));
+    book().save_stars_again(false);
 }
 
 /// How many of the `lost` clips are starred: auto-cleanup holds off while there are any.
@@ -1261,14 +1697,16 @@ const GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// What auto-cleanup would move to the Recycle Bin, oldest first: clips older than the age limit,
 /// then the oldest until the rest fit under the size limit. Favorites are never picked and don't
-/// count toward the size.
-pub fn cleanup_plan(clips: &[Clip], favs: &std::collections::BTreeSet<String>, rule: Cleanup, now: SystemTime) -> Vec<PathBuf> {
-    let age = |c: &Clip| now.duration_since(c.modified).unwrap_or_default();
+/// count toward the size, nor do clips the user took back out of the Recycle Bin (`before`: what
+/// cleanup recycled before, see `recycled_before`). The preview and the real pass both go by this.
+pub fn cleanup_plan(clips: &[Clip], favs: &std::collections::BTreeSet<String>, before: &Recycled, rule: Cleanup, now: SystemTime) -> Vec<PathBuf> {
+    let age = |c: &Clip| now.duration_since(c.since).unwrap_or_default();
     // Compared without case or slashes: a star filed under the folder typed another way still counts.
     let favs: std::collections::HashSet<String> = favs.iter().map(|k| fold(k)).collect();
-    let mut others: Vec<&Clip> = clips.iter().filter(|c| !favs.contains(&fold(&c.path.display().to_string()))).collect();
+    let mut others: Vec<&Clip> = clips.iter().filter(|c| !favs.contains(&fold(&c.path.display().to_string())) && !before.contains(&recycled_mark(c))).collect();
     let mut total: u64 = others.iter().map(|c| c.bytes).sum();
-    others.sort_by_key(|c| c.modified);
+    // Clips copied in together are as old as each other here: then by their own date.
+    others.sort_by_key(|c| (c.since, c.modified));
     let mut out = Vec::new();
     for c in others.into_iter().filter(|c| age(c) >= GRACE) {
         let too_old = rule.max_age.is_some_and(|max| age(c) > max);
@@ -1279,6 +1717,158 @@ pub fn cleanup_plan(clips: &[Clip], favs: &std::collections::BTreeSet<String>, r
         }
     }
     out
+}
+
+/// The clips auto-cleanup moved to the Recycle Bin (`recycled_mark`), kept in recycled.json. One of
+/// them in the clips folder again was put back by the user, so it's never taken a second time.
+pub type Recycled = std::collections::BTreeSet<String>;
+
+/// At most this many are remembered; past that the ones with the oldest clips go.
+const RECYCLED_MAX: usize = 10_000;
+
+/// How a clip is known again after a trip through the Recycle Bin, whatever it's called by then: its
+/// date to the nanosecond, then its size. In order of date.
+fn recycled_mark(c: &Clip) -> String {
+    format!("{:020}:{}", c.modified.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos(), c.bytes)
+}
+
+fn recycled_file() -> PathBuf {
+    crate::config::dir().join("recycled.json")
+}
+
+/// What's in recycled.json, with any that couldn't be saved there yet.
+static RECYCLED: Mutex<Recycled> = Mutex::new(Recycled::new());
+
+/// What auto-cleanup recycled before, as last read or added to, for its preview.
+pub fn recycled_before() -> Recycled {
+    RECYCLED.lock().unwrap().clone()
+}
+
+/// Puts what's in `file` and in `known` together, in both. An error if the file can't be read; if it
+/// can't be saved, `known` still has them all, for the next time.
+fn sync_recycled(file: &Path, known: &Mutex<Recycled>) -> Result<Recycled, Unread> {
+    let _guard = STORES.lock();
+    let saved: Recycled = read_or_new(file, READ_TRIES)?;
+    let mut all = known.lock().unwrap();
+    all.extend(saved.iter().cloned());
+    while all.len() > RECYCLED_MAX {
+        all.pop_first();
+    }
+    if *all != saved {
+        save_unlocked(file, &*all, false);
+    }
+    Ok(all.clone())
+}
+
+/// Tells when the PC's clock was changed, by how far it moved against the time gone by (which counts
+/// sleep too): then every clip looks older or newer than it is. Across a restart (`resume`) there's
+/// only how it stood the last time.
+struct Clock {
+    seen: (SystemTime, std::time::Instant),
+    /// How much longer it has to go on steadily.
+    wait: std::time::Duration,
+    /// When it was last saved (`clock_steady_in`).
+    saved: Option<std::time::Instant>,
+}
+
+impl Clock {
+    /// The clock has to go on steadily this long after a jump, so there's time to set it right.
+    const STEADY: std::time::Duration = std::time::Duration::from_secs(3600);
+    /// Windows sets it right by seconds now and then; that's no jump.
+    const SLACK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    /// Longer than this since the app last ran, and the clock may well be wrong. A PC that was only
+    /// off that long waits an hour for nothing; one used once a week doesn't.
+    const AWAY: std::time::Duration = std::time::Duration::from_secs(8 * 86_400);
+
+    /// The clock at start, given what was `saved` of it (`Holds::clock`): one that went back, or on by
+    /// more than `AWAY`, counts as changed, and a wait that was running goes on.
+    fn resume(saved: Option<(u64, u64)>, now: SystemTime, at: std::time::Instant) -> Clock {
+        let secs = std::time::Duration::from_secs;
+        let wait = saved.map_or(secs(0), |(seen, left)| {
+            let gap = SystemTime::UNIX_EPOCH.checked_add(secs(seen)).map(|seen| now.duration_since(seen).map_err(|e| e.duration()));
+            match gap {
+                Some(Ok(on)) if on <= Self::AWAY => secs(left).min(Self::STEADY),
+                Some(Err(back)) if back <= Self::SLACK => secs(left).min(Self::STEADY),
+                _ => {
+                    crate::log::write("The PC's clock went back, or on by more than a week, since the app last ran, so auto-cleanup and the archive wait an hour before they go by it.");
+                    Self::STEADY
+                }
+            }
+        });
+        Clock { seen: (now, at), wait, saved: None }
+    }
+
+    /// Whether the clock, `now` at the moment `at`, can be gone by. Asked at every pass.
+    fn steady(&mut self, now: SystemTime, at: std::time::Instant) -> bool {
+        let gone = at.duration_since(self.seen.1);
+        let expected = self.seen.0 + gone;
+        let off = now.duration_since(expected).unwrap_or_else(|e| e.duration());
+        self.seen = (now, at);
+        if off > Self::SLACK {
+            self.wait = Self::STEADY;
+            crate::log::write("The PC's clock was changed, so auto-cleanup and the archive wait an hour before they go by it.");
+        } else {
+            self.wait = self.wait.saturating_sub(gone);
+        }
+        self.wait.is_zero()
+    }
+}
+
+/// `t` as `Holds::clock` keeps it, in seconds.
+fn since_epoch(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// The clock as auto-cleanup and the archive watch it; None until the first look.
+static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+/// How much longer they wait for it, in seconds, for the window.
+static CLOCK_WAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many minutes auto-cleanup and the archive still wait as the PC's clock was changed, if they do.
+pub fn clock_wait() -> Option<u64> {
+    let secs = CLOCK_WAIT.load(std::sync::atomic::Ordering::Relaxed);
+    (secs > 0).then(|| secs.div_ceil(60))
+}
+
+/// Why auto-cleanup and the archive can't tell whether anything holds them, for the window.
+pub static HOLDS_UNREAD: Mutex<Option<String>> = Mutex::new(None);
+
+/// Whether auto-cleanup and the archive may run as far as the holds' file and the PC's clock go: it can
+/// be read (if not, `HOLDS_UNREAD` says why, and the log once), and the clock can be gone by (`Clock`).
+fn clock_steady() -> bool {
+    let why = edit_holds(&holds_file(), false, |_| ()).err().map(|e| e.to_string());
+    let before = std::mem::replace(&mut *HOLDS_UNREAD.lock().unwrap(), why.clone());
+    if let Some(why) = why {
+        if before.is_none() {
+            crate::log::write(&format!("Auto-cleanup and the archive are holding off: {why}."));
+        }
+        return false;
+    }
+    let mut clock = CLOCK.lock().unwrap();
+    let steady = clock_steady_in(&holds_file(), &mut clock, SystemTime::now(), std::time::Instant::now());
+    CLOCK_WAIT.store(clock.as_ref().map_or(0, |c| c.wait.as_secs_f64().ceil() as u64), std::sync::atomic::Ordering::Relaxed);
+    steady
+}
+
+/// `clock_steady` with the clock kept in `file` across restarts: at each look while it waits, so
+/// short runs of the app add up to the hour, and else every few minutes.
+fn clock_steady_in(file: &Path, clock: &mut Option<Clock>, now: SystemTime, at: std::time::Instant) -> bool {
+    if clock.is_none() {
+        // Can't be read now: it isn't known whether a wait was running.
+        let Ok(saved) = edit_holds(file, false, |h| h.clock) else { return false };
+        *clock = Some(Clock::resume(saved, now, at));
+    }
+    let Some(c) = clock else { return false };
+    let steady = c.steady(now, at);
+    if !steady || c.saved.is_none_or(|s| at.duration_since(s) >= Clock::SLACK) {
+        let seen = since_epoch(now);
+        let left = c.wait.as_secs_f64().ceil() as u64;
+        // Not saved: the next look tries again.
+        if edit_holds(file, false, |h| h.clock = Some((seen, left))).is_ok() {
+            c.saved = Some(at);
+        }
+    }
+    steady
 }
 
 static CLEANUP: Mutex<Option<(String, Cleanup, String)>> = Mutex::new(None);
@@ -1309,13 +1899,52 @@ pub fn set_cleanup(folder: &str, ok: &str, rule: Cleanup) {
     *CLEANUP.lock().unwrap() = Some((folder.to_string(), rule, ok.to_string()));
 }
 
+/// The stars auto-cleanup goes by in the clips folder `folder`, from `book` and the folder they were
+/// `filed` against, or why it holds off: any of them can't be read, or some starred clip would look
+/// like any other.
+fn cleanup_stars(book: &Book, filed: &Path, folder: &str) -> Result<std::collections::BTreeSet<String>, String> {
+    // The stars here couldn't all be saved under this folder: some would look unstarred.
+    if unfiled(read_filed(filed).map_err(|e| e.to_string())?.as_deref(), folder) {
+        return Err(format!("the stars, tags, notes or share links aren't all saved for the clips folder {folder} yet (see General > Storage)"));
+    }
+    let favs = book.sure_stars()?;
+    // Starred clips from an old clips folder that weren't found: they'd look like any other clip.
+    let gone = book.lost.load().map_err(|e| e.to_string())?;
+    if held(&book.lost.file).map_err(|e| e.to_string())? {
+        return Err("the list of starred clips it couldn't find was put back from a backup, so some may be missing; it goes on once you say so in General > Storage".into());
+    }
+    match lost_stars(&gone, &favs) {
+        0 => Ok(favs),
+        n => Err(format!("{n} starred clips from an earlier clips folder weren't found (see General > Storage)")),
+    }
+}
+
+/// Saves the marks that couldn't be yet, whether or not there's a cleanup rule: in the tray nothing
+/// else may wake the window's own tries (`App::tend_stores`).
+fn save_waiting(book: &Book) {
+    if book.unsaved() {
+        book.save(true);
+    }
+}
+
 /// Once a minute, moves what `cleanup_plan` picks to the Recycle Bin. A clip that can't be moved
 /// (open somewhere, or one the Recycle Bin wouldn't surely take: see `recycle_unasked`) is left
-/// alone after that.
+/// alone after that. With the bin full, the rest wait until there's room in it again.
 pub fn start_cleanup() {
     let mut skipped = std::collections::HashSet::new();
-    let (mut held, mut risky) = (false, false);
+    let (mut held, mut risky, mut full) = (false, false, false);
+    // For the preview and what General > Storage says, until the first pass.
+    std::thread::spawn(|| {
+        _ = sync_recycled(&recycled_file(), &RECYCLED);
+        clock_steady();
+    });
     every(60, &CLEANUP, move |(folder, rule, ok)| {
+        save_waiting(book());
+        crate::upload::save();
+        let now = SystemTime::now();
+        if !clock_steady() {
+            return;
+        }
         if rule == Cleanup::default() || folder.is_empty() {
             return;
         }
@@ -1329,29 +1958,27 @@ pub fn start_cleanup() {
             return;
         }
         risky = false;
-        // The stars here couldn't all be saved under this folder: some would look unstarred.
-        if unfiled(filed().as_deref(), &folder) {
-            if !held {
-                crate::log::write(&format!("Auto-cleanup is holding off: the stars couldn't be saved for the clips folder {folder}; that's tried again at the next start (see General > Storage)."));
+        let stars = cleanup_stars(book(), &filed_file(), &folder);
+        let (favs, before) = match stars.and_then(|f| Ok((f, sync_recycled(&recycled_file(), &RECYCLED).map_err(|e| e.to_string())?))) {
+            Ok(read) => read,
+            Err(why) => {
+                if !held {
+                    crate::log::write(&format!("Auto-cleanup is holding off: {why}."));
+                }
+                held = true;
+                return;
             }
-            held = true;
-            return;
-        }
-        let favs = favorites();
-        // Starred clips from an old clips folder that weren't found: they'd look like any other clip.
-        let lost = lost_stars(&lost(), &favs);
-        if lost > 0 {
-            if !held {
-                crate::log::write(&format!("Auto-cleanup is holding off: {lost} starred clips from an earlier clips folder weren't found (see General > Storage)."));
-            }
-            held = true;
-            return;
-        }
+        };
         held = false;
-        let plan = cleanup_plan(&list(&folder, usize::MAX), &favs, rule, SystemTime::now());
-        cleanup_pass(plan, &mut skipped, favorites, recycle_unasked, |path| {
+        let clips = list(&folder, usize::MAX);
+        let listed: HashMap<&Path, &Clip> = clips.iter().map(|c| (c.path.as_path(), c)).collect();
+        let plan = cleanup_plan(&clips, &favs, &before, rule, now).into_iter().map(|p| (listed[p.as_path()].bytes, p)).map(|(n, p)| (p, n)).collect();
+        let waiting = cleanup_pass(plan, &mut skipped, || book().sure_stars(), bin_of, recycle_unasked, |path| {
+            // Put back by the user, it stays.
+            RECYCLED.lock().unwrap().insert(recycled_mark(listed[path]));
+            _ = sync_recycled(&recycled_file(), &RECYCLED);
             // Its tags and note go too, as when it's recycled in the window.
-            moved_on_disk(path, None);
+            moved(path, None, false, true);
             // Its share link too: nothing would show it any more. Before the window hears of the
             // clip, so it reads the links without this one.
             if let Err(e) = crate::upload::delete_link(path) {
@@ -1360,26 +1987,67 @@ pub fn start_cleanup() {
             MOVED.lock().unwrap().push((path.to_path_buf(), None));
             crate::log::write(&format!("Auto-cleanup moved {} to the Recycle Bin (its drive was checked to have one that takes it).", path.display()));
         });
+        if waiting > 0 && !full {
+            crate::log::write(&format!("Auto-cleanup is waiting with {}: the Recycle Bin is full, and Windows would delete the oldest things in it for good. It goes on once there's room.", crate::count(waiting, "clip")));
+        }
+        full = waiting > 0;
     });
 }
 
 /// One auto-cleanup pass: moves each clip in `plan` to the Recycle Bin with `recycle`, then calls
-/// `done` for it. One starred since the plan was made is spared: `favorites` is read again before
-/// each (the window saves a star right away). One that can't be moved is logged and goes in
-/// `skipped`, which is left alone from then on.
-fn cleanup_pass(plan: Vec<PathBuf>, skipped: &mut std::collections::HashSet<PathBuf>, favorites: impl Fn() -> std::collections::BTreeSet<String>, recycle: impl Fn(&Path) -> anyhow::Result<()>, mut done: impl FnMut(&Path)) {
-    for path in plan {
-        if skipped.contains(&path) || stored_key(favorites().iter(), &path).is_some() {
+/// `done` for it. One starred since the plan was made is spared: `favorites` is asked again before
+/// each, and the pass ends when they can't be told any more.
+/// One that can't be moved is logged and goes in `skipped`, which is left alone from then on.
+/// Each clip is counted against what the Recycle Bin on its drive (`bin`) still takes: from the
+/// first that doesn't fit, that drive's clips wait, so nothing in the bin is dropped for them and
+/// the oldest still go first. Returns how many wait.
+fn cleanup_pass(plan: Vec<(PathBuf, u64)>, skipped: &mut std::collections::HashSet<PathBuf>, favorites: impl Fn() -> Result<std::collections::BTreeSet<String>, String>, bin: impl Fn(&Path) -> Option<(String, Bin)>, recycle: impl Fn(&Path) -> anyhow::Result<()>, mut done: impl FnMut(&Path)) -> usize {
+    // By drive: what its bin holds by our own count, or None once it's full.
+    let mut bins: HashMap<String, Option<u64>> = HashMap::new();
+    let mut waiting = 0;
+    for (path, size) in plan {
+        if skipped.contains(&path) {
             continue;
+        }
+        let favs = match favorites() {
+            Ok(favs) => favs,
+            Err(why) => {
+                crate::log::write(&format!("Auto-cleanup stopped, to go on later: {why}."));
+                return waiting;
+            }
+        };
+        if stored_key(favs.iter(), &path).is_some() {
+            continue;
+        }
+        // Not told, or one that wouldn't take it even when empty: `recycle` says why.
+        let bin = bin(&path);
+        if let Some((drive, bin)) = &bin
+            && bin_refuses(*bin, size).is_none()
+        {
+            let holds = bins.entry(drive.clone()).or_insert(Some(bin.used));
+            match holds {
+                Some(n) if size <= bin_room(*bin, *n) => *n = (*n).max(bin.used) + size,
+                _ => {
+                    *holds = None;
+                    waiting += 1;
+                    continue;
+                }
+            }
         }
         match recycle(&path) {
             Ok(()) => done(&path),
+            // It filled up since it was asked just above.
+            Err(e) if e.is::<BinFull>() => {
+                bins.extend(bin.map(|(drive, _)| (drive, None)));
+                waiting += 1;
+            }
             Err(e) => {
                 crate::log::write(&format!("Auto-cleanup left {} alone: {e:#}", path.display()));
                 skipped.insert(path);
             }
         }
     }
+    waiting
 }
 
 /// On a thread of its own, every `secs` seconds: `pass` with the rule in `slot`, unless it's None.
@@ -1405,8 +2073,8 @@ pub struct Archive {
 /// What the archive would move, oldest first: clips older than `after` (never one from the last
 /// 10 minutes).
 pub fn archive_plan(clips: &[Clip], after: std::time::Duration, now: SystemTime) -> Vec<&Clip> {
-    let mut out: Vec<&Clip> = clips.iter().filter(|c| now.duration_since(c.modified).unwrap_or_default() > after.max(GRACE)).collect();
-    out.sort_by_key(|c| c.modified);
+    let mut out: Vec<&Clip> = clips.iter().filter(|c| now.duration_since(c.since).unwrap_or_default() > after.max(GRACE)).collect();
+    out.sort_by_key(|c| (c.since, c.modified));
     out
 }
 
@@ -1423,31 +2091,124 @@ pub fn archived(dir: &Path) -> Option<Vec<Clip>> {
 }
 
 static ARCHIVE: Mutex<Option<(String, Archive, String)>> = Mutex::new(None);
-/// Clips the archive moved (old, new) or auto-cleanup recycled (old, None), for the window to
-/// carry or drop stars, tags and notes in its own copy. Reloading the files instead could lose a
-/// star or tag set while the thread was writing.
+/// Clips the archive moved (old, new) or auto-cleanup recycled (old, None), for the window to follow:
+/// what it shows, picks and queues. Their marks went along already (`moved`).
 static MOVED: Mutex<Vec<(PathBuf, Option<PathBuf>)>> = Mutex::new(Vec::new());
 
 pub fn take_moved() -> Vec<(PathBuf, Option<PathBuf>)> {
     std::mem::take(&mut MOVED.lock().unwrap())
 }
+
+/// Why an archive pass ended before its last clip. The rest wait; none of them is given up on.
+#[derive(PartialEq, Clone, Debug)]
+enum ArchiveStop {
+    /// The archive's drive or NAS isn't there any more.
+    Gone,
+    /// Its drive is full.
+    Full,
+    /// Its drive can't say that a copy is on the disk (`flush`), so no original may go.
+    NoFlush,
+    /// The app may not write in it, or its drive is write-protected.
+    Denied,
+    /// The stars, tags or notes can't be read, so they couldn't go along.
+    Unread(String),
+}
+
+/// Whether moving a clip failed for a reason that would stop every other clip too, given whether
+/// the archive folder is still there and `writes`, whether the app can write in it (asked only when
+/// access was denied, as that may be the clip's doing); None if it's about that clip (open somewhere, say).
+fn archive_stop(e: &std::io::Error, there: bool, writes: impl FnOnce() -> bool) -> Option<ArchiveStop> {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull, Unsupported};
+    match e.kind() {
+        Unsupported => Some(ArchiveStop::NoFlush),
+        StorageFull | QuotaExceeded => Some(ArchiveStop::Full),
+        // The drive or network dropped, though it may be back already: not ready, the network
+        // errors (path, busy, device, adapter, name gone...), timed out, device gone, unreachable.
+        _ if there && (e.raw_os_error() == Some(19) || e.raw_os_error() == Some(5) && !writes()) => Some(ArchiveStop::Denied),
+        _ if !there || matches!(e.raw_os_error(), Some(21 | 51 | 53..=55 | 59 | 64 | 65 | 67 | 121 | 433 | 1167 | 1231 | 1232 | 1236)) => Some(ArchiveStop::Gone),
+        _ => None,
+    }
+}
+
+/// One archive pass: moves each clip in `plan` into its folder there with `shift`, then calls `done`
+/// with where it was and is. Before each, `ready` says if the stars, tags and notes can go along.
+/// One that can't be moved is logged and goes in `skipped`, which is left alone from then on; when
+/// it's the archive that failed (`there`: whether its folder is, `writes`: whether that can be written
+/// in), the pass ends, saying why. A game folder in it that can't be only keeps its own clips waiting.
+fn archive_pass(plan: Vec<(PathBuf, PathBuf)>, skipped: &mut std::collections::HashSet<PathBuf>, ready: impl Fn() -> Result<(), String>, there: impl Fn() -> bool, writes: impl Fn() -> bool, shift: impl Fn(&Path, &Path) -> std::io::Result<PathBuf>, mut done: impl FnMut(&Path, &Path)) -> Option<ArchiveStop> {
+    for (path, dir) in plan {
+        if skipped.contains(&path) {
+            continue;
+        }
+        if let Err(why) = ready() {
+            return Some(ArchiveStop::Unread(why));
+        }
+        match shift(&path, &dir) {
+            Ok(new) => done(&path, &new),
+            Err(e) => match archive_stop(&e, there(), &writes) {
+                Some(stop) => return Some(stop),
+                None => {
+                    crate::log::write(&format!("Archive left {} alone: {e}", path.display()));
+                    skipped.insert(path);
+                }
+            },
+        }
+    }
+    None
+}
+
+/// Whether a file can be made, renamed and removed in `dir`: tried with an empty one that Windows
+/// removes as it's closed.
+fn can_write(dir: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Foundation::GENERIC_WRITE;
+    use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
+    let file = dir.join(format!("replay-vault-check-{}.tmp", crate::config::random_hex()));
+    std::fs::OpenOptions::new().write(true).create_new(true).access_mode(GENERIC_WRITE.0 | DELETE.0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0).open(file).is_ok()
+}
+
+/// Whether the stars, tags, notes and fingerprints can all be read now, or why not.
+fn marks_readable() -> Result<(), String> {
+    let (favs, tags, notes, lost) = book().load();
+    favs.map(drop).and(tags.map(drop)).and(notes.map(drop)).and(lost.map(drop)).and(prints().map(drop)).map_err(|e| e.to_string())
+}
+
+/// What General > Storage says while the archive's drive is there but takes no more clips.
+pub static ARCHIVE_WAITS: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// The archive folder whose drive can't flush, until another is picked (or the app restarts).
+static NO_FLUSH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 /// Set while the archive folder wasn't there the last time it was looked for.
 pub static ARCHIVE_MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The clips folder and archive rule to work with, and the folder it may work in anyway (`ok`, see
 /// `rules_off`), from the saved settings; None is off.
 pub fn set_archive(folder: &str, ok: &str, rule: Option<Archive>) {
+    // Said of the folder before; the next pass tells of this one.
+    if ARCHIVE.lock().unwrap().as_ref().map(|(_, r, _)| &r.dir) != rule.as_ref().map(|r| &r.dir) {
+        *ARCHIVE_WAITS.lock().unwrap() = None;
+        // Picked again later, it's tried again: another drive may be there by then.
+        *NO_FLUSH.lock().unwrap() = None;
+    }
     *ARCHIVE.lock().unwrap() = rule.map(|r| (folder.to_string(), r, ok.to_string()));
 }
 
 /// Every 5 minutes, moves what `archive_plan` picks into the archive's folder of the same name
 /// (VALORANT\x.mp4 to <archive>\VALORANT\x.mp4), with its star, tags, note and share link. If the
-/// archive folder isn't there (a NAS that's off), waits for it, saying so in the log once.
+/// archive folder isn't there (a NAS that's off) or its drive is full, also partway through, the
+/// rest wait for it, saying so in the log once.
 pub fn start_archive() {
     use std::sync::atomic::Ordering::Relaxed;
     let mut skipped = std::collections::HashSet::new();
     let mut held = false;
+    // Why the last pass stopped.
+    let mut stopped = None;
     every(300, &ARCHIVE, move |(folder, rule, ok)| {
+        let now = SystemTime::now();
+        if !clock_steady() {
+            return;
+        }
         let _pass = pass_running();
         if let Some(why) = folder_risk(&folder, &ok) {
             if !held {
@@ -1463,27 +2224,41 @@ pub fn start_archive() {
             }
             return;
         }
-        ARCHIVE_MISSING.store(false, Relaxed);
-        let clips = list(&folder, usize::MAX);
-        for c in archive_plan(&clips, rule.after, SystemTime::now()) {
-            if skipped.contains(&c.path) {
-                continue;
-            }
-            let dir = c.group.as_ref().map_or(rule.dir.clone(), |g| rule.dir.join(g));
-            match move_into(&c.path, &dir, "") {
-                Ok(new) => {
-                    // Written here too, so it holds while the window is asleep in the tray. Read
-                    // fresh: a copy to a NAS can take a while.
-                    moved_on_disk(&c.path, Some(&new));
-                    MOVED.lock().unwrap().push((c.path.clone(), Some(new.clone())));
-                    crate::log::write(&format!("Archived {} to {}.", c.path.display(), new.display()));
-                }
-                Err(e) => {
-                    crate::log::write(&format!("Archive left {} alone: {e}", c.path.display()));
-                    skipped.insert(c.path.clone());
-                }
-            }
+        if ARCHIVE_MISSING.swap(false, Relaxed) {
+            crate::log::write("The archive folder is back; clips move there again.");
+            // Some may have failed only because it was going away.
+            skipped.clear();
         }
+        // Each try would copy a whole clip for nothing.
+        if NO_FLUSH.lock().unwrap().as_ref() == Some(&rule.dir) {
+            return;
+        }
+        let clips = list(&folder, usize::MAX);
+        let plan = archive_plan(&clips, rule.after, now).into_iter().map(|c| (c.path.clone(), c.group.as_ref().map_or(rule.dir.clone(), |g| rule.dir.join(g)))).collect();
+        let stop = archive_pass(plan, &mut skipped, marks_readable, || rule.dir.is_dir(), || can_write(&rule.dir), |path, dir| move_into(path, dir, ""), |old, new| {
+            moved(old, Some(new), false, true);
+            MOVED.lock().unwrap().push((old.to_path_buf(), Some(new.to_path_buf())));
+            crate::log::write(&format!("Archived {} to {}.", old.display(), new.display()));
+        });
+        let (why, shown) = match &stop {
+            None => (String::new(), None),
+            Some(ArchiveStop::Gone) => ("its drive or NAS dropped".to_string(), None),
+            Some(ArchiveStop::Full) => ("its drive is full".into(), Some("That folder's drive is full. Clips wait until there's room, then go on by themselves.")),
+            Some(ArchiveStop::NoFlush) => ("its drive can't confirm that a copy is safely stored, so no clip is removed for one. That's tried again after a restart, or when the folder is picked again".into(), Some("That folder's drive can't confirm that a copy is safely stored, so clips stay where they are. Pick a folder on another drive.")),
+            Some(ArchiveStop::Denied) => ("it can't be written to (no permission, or write-protected)".into(), Some("That folder can't be written to (no permission, or its drive is write-protected). Clips wait until it can be, then go on by themselves.")),
+            Some(ArchiveStop::Unread(why)) => (why.clone(), None),
+        };
+        if stop.is_some() && stop != stopped {
+            crate::log::write(&format!("The archive in {} stopped, and the other clips wait: {why}.", rule.dir.display()));
+        }
+        if stop == Some(ArchiveStop::Gone) {
+            ARCHIVE_MISSING.store(true, Relaxed);
+        }
+        if stop == Some(ArchiveStop::NoFlush) {
+            *NO_FLUSH.lock().unwrap() = Some(rule.dir);
+        }
+        *ARCHIVE_WAITS.lock().unwrap() = shown;
+        stopped = stop;
     });
 }
 
@@ -1561,6 +2336,8 @@ pub fn free_space(folder: &str) -> Option<u64> {
 pub struct Preview {
     pub frame: Option<media::Frame>,
     pub secs: Option<f64>,
+    /// The width asked for.
+    pub width: usize,
 }
 
 /// Makes thumbnails and frame previews on one background thread, so the window never waits on a
@@ -1650,7 +2427,7 @@ impl Previews {
                 // Never past the end (a short clip asked for its 1 s frame).
                 let at = (key.1 as f64 / 10.0).min(secs.unwrap_or(0.0) - 0.1).max(0.0);
                 let frame = if want.quick { media::keyframe(&key.0, at, want.width) } else { media::frame(&key.0, at, want.width) }.ok();
-                lock.lock().unwrap_or_else(|e| e.into_inner()).finish(key, Preview { frame, secs });
+                lock.lock().unwrap_or_else(|e| e.into_inner()).finish(key, Preview { frame, secs, width: want.width });
                 repaint();
             }
         });
@@ -1819,11 +2596,12 @@ fn free_name(p: &Path) -> bool {
 /// took the name meanwhile (a second trim of the same clip) stays, and the export gets the next
 /// free name. Something can hold the new file for a moment (antivirus, Explorer's thumbnails), so
 /// that's retried for about 5 s; held longer, the whole file is kept under its hidden name and the
-/// error says where (`kept_note`). On any other failure the hidden file is removed. Returns the
-/// name it got. The hidden file is claimed (`claim`) before `make` writes there, as Windows'
-/// writer writes over whatever is at its name: a file already there (a clip renamed to that name
-/// in capitals is the same file to Windows) stays as it is, and the export takes the next name.
-pub(crate) fn make_export(pick: impl Fn() -> PathBuf, make: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<PathBuf> {
+/// error says where (`kept_note`). On any other failure, and once `cancelled` before it's named, the
+/// hidden file is removed, also as soon as it's let go within about 5 s. Returns the name it got.
+/// The hidden file is claimed (`claim`) before `make` writes there, as Windows' writer writes over
+/// whatever is at its name: a file already there (a clip renamed to that name in capitals is the
+/// same file to Windows) stays as it is, and the export takes the next name.
+pub(crate) fn make_export(pick: impl Fn() -> PathBuf, cancelled: impl Fn() -> bool, make: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<PathBuf> {
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_SHARING_VIOLATION};
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     use windows::core::{HRESULT, HSTRING};
@@ -1843,6 +2621,7 @@ pub(crate) fn make_export(pick: impl Fn() -> PathBuf, make: impl FnOnce(&Path) -
         let from = HSTRING::from(tmp.as_os_str());
         let (mut tries, mut taken) = (0, 0);
         loop {
+            anyhow::ensure!(!cancelled(), "stopped");
             // No MOVEFILE_REPLACE_EXISTING: a file already there stays.
             match unsafe { MoveFileExW(&from, &HSTRING::from(out.as_os_str()), MOVE_FILE_FLAGS(0)) } {
                 Ok(()) => return Ok(out),
@@ -1868,7 +2647,12 @@ pub(crate) fn make_export(pick: impl Fn() -> PathBuf, make: impl FnOnce(&Path) -
         }
     });
     if named.is_err() && !keep {
-        let _ = std::fs::remove_file(&tmp);
+        for _ in 0..10 {
+            match std::fs::remove_file(&tmp) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(std::time::Duration::from_millis(500)),
+                _ => break,
+            }
+        }
     }
     named
 }
@@ -1933,11 +2717,11 @@ mod tests {
         let first = q.next().map(|(k, _)| k);
         assert_eq!(first, Some(key("b.mp4")), "asked last, in the newest frame");
         assert!(!q.want.contains_key(&key("old.mp4")), "not asked for in the last two frames: dropped");
-        q.finish(key("b.mp4"), Preview { frame: None, secs: Some(1.0) });
+        q.finish(key("b.mp4"), Preview { frame: None, secs: Some(1.0), width: 160 });
         assert!(q.done.contains_key(&key("b.mp4")));
         assert_eq!(q.next().map(|(k, _)| k), Some(key("a.mp4")));
         q.forget(|k| k.0 != Path::new("a.mp4"));
-        q.finish(key("a.mp4"), Preview { frame: None, secs: None });
+        q.finish(key("a.mp4"), Preview { frame: None, secs: None, width: 160 });
         assert!(!q.done.contains_key(&key("a.mp4")), "forgotten while being made");
         assert_eq!(q.next().map(|(k, _)| k), Some(key("c.mp4")));
         assert!(q.next().is_none());
@@ -2059,7 +2843,7 @@ mod tests {
         let src = dir.join("Ace.mp4");
         let pick = || copy_name(&src, "trim");
         let out = dir.join("Ace (trim).mp4");
-        let got = make_export(pick, |tmp| {
+        let got = make_export(pick, || false, |tmp| {
             assert_eq!(tmp, export_temp(&out));
             std::fs::write(tmp, b"new")?;
             assert!(list(&dir.display().to_string(), 10).is_empty(), "not listed while it's made");
@@ -2069,7 +2853,7 @@ mod tests {
         assert_eq!(got, out);
         assert_eq!(std::fs::read(&out).unwrap(), b"new");
         assert!(!export_temp(&out).exists());
-        let e = make_export(pick, |tmp| {
+        let e = make_export(pick, || false, |tmp| {
             std::fs::write(tmp, b"half")?;
             anyhow::bail!("cut short")
         });
@@ -2077,7 +2861,7 @@ mod tests {
         let second = dir.join("Ace (trim 2).mp4");
         assert!(!second.exists() && !export_temp(&second).exists());
         // Another trim takes "(trim 2)" while this one is made: this one becomes "(trim 3)".
-        let got = make_export(pick, |tmp| {
+        let got = make_export(pick, || false, |tmp| {
             std::fs::write(tmp, b"second")?;
             std::fs::write(&second, b"other")?;
             Ok(())
@@ -2104,7 +2888,7 @@ mod tests {
         let stale = std::cell::Cell::new(true);
         // The first pick was made before that file was there.
         let pick = || if stale.replace(false) { dir.join("Ace (trim).mp4") } else { copy_name(&src, "trim") };
-        let got = make_export(pick, |tmp| {
+        let got = make_export(pick, || false, |tmp| {
             assert_eq!(tmp, export_temp(&dir.join("Ace (trim 2).mp4")));
             std::fs::write(tmp, b"new")?;
             Ok(())
@@ -2114,7 +2898,7 @@ mod tests {
         assert_eq!(std::fs::read(&got).unwrap(), b"new");
         assert_eq!(std::fs::read(&mine).unwrap(), b"my clip");
         stale.set(true);
-        let e = make_export(pick, |tmp| {
+        let e = make_export(pick, || false, |tmp| {
             std::fs::write(tmp, b"half")?;
             anyhow::bail!("cut short")
         });
@@ -2136,6 +2920,7 @@ mod tests {
         let holder = std::cell::RefCell::new(None);
         let e = make_export(
             || out.clone(),
+            || false,
             |tmp| {
                 std::fs::write(tmp, b"whole")?;
                 // Opened sharing nothing, as an antivirus scan might: it can't be renamed.
@@ -2208,11 +2993,11 @@ mod tests {
     fn filed_folder_round_trips() {
         let dir = std::env::temp_dir().join(format!("instant-replay-filed-{}", crate::config::random_hex()));
         let file = dir.join("filed.json");
-        assert_eq!(read_filed(&file), None);
+        assert_eq!(read_filed(&file).unwrap(), None);
         write_json(&file, &r"D:\Clips".to_string()).unwrap();
-        assert_eq!(read_filed(&file).as_deref(), Some(r"D:\Clips"));
+        assert_eq!(read_filed(&file).unwrap().as_deref(), Some(r"D:\Clips"));
         write_json(&file, &String::new()).unwrap();
-        assert_eq!(read_filed(&file), None);
+        assert_eq!(read_filed(&file).unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2264,8 +3049,8 @@ mod tests {
         set_tag(&mut t, b, "aces", true);
         set_tag(&mut t, b, "  ", true);
         assert_eq!(t[&b.display().to_string()].iter().collect::<Vec<_>>(), ["Aces"]);
-        write_tags(&file, &t);
-        assert_eq!(read_tags(&file), t);
+        save_json(&file, &t);
+        assert_eq!(read_tags(&file).unwrap(), t);
         set_tag(&mut t, b, "Aces", false);
         assert!(!t.contains_key(&b.display().to_string()), "no tags left: no entry");
         let c = Path::new(r"C:\clips\c.mp4");
@@ -2312,39 +3097,32 @@ mod tests {
     }
 
     /// A clip renamed to the name of one deleted outside the app keeps its own star, tags, note and
-    /// fingerprint, not the gone clip's leftovers. Uses the tests' own copies of the files.
+    /// fingerprint, not the gone clip's leftovers. Temp files.
     #[test]
     fn moved_drops_leftovers_at_the_new_name() {
-        let dir = std::env::temp_dir().join("instant-replay-moved-leftovers");
+        let dir = std::env::temp_dir().join(format!("instant-replay-moved-leftovers-{}", crate::config::random_hex()));
         let (old, new, gone) = (dir.join("a.mp4"), dir.join("b.mp4"), dir.join("c.mp4"));
         let key = |p: &Path| p.display().to_string();
-        let mut favs: std::collections::BTreeSet<String> = [key(&new)].into();
-        let mut t = Tags::new();
-        set_tag(&mut t, &old, "Aces", true);
-        set_tag(&mut t, &new, "Funny", true);
-        let mut n = Notes::new();
-        set_note(&mut n, &new, "someone else's clip");
-        set_note(&mut n, &gone, "stays");
-        edit_store(&prints_file(), read_prints, |p| {
-            p.insert(key(&old), "1:aa".into());
-            p.insert(key(&new), "2:bb".into());
-            true
-        });
-        moved(&mut favs, &mut t, &mut n, &old, Some(&new), false);
+        let book = book_in(&dir);
+        assert!(book.load().0.is_ok());
+        assert!(book.change(false, |m| {
+            m.favs.insert(key(&new));
+            set_tag(m.tags, &old, "Aces", true);
+            set_tag(m.tags, &new, "Funny", true);
+            set_note(m.notes, &new, "someone else's clip");
+            set_note(m.notes, &gone, "stays");
+        }));
+        assert!(save_json(&book.prints, &Prints::from([(key(&old), "1:aa".into()), (key(&new), "2:bb".into())])));
+        assert!(book.moved(&old, Some(&new), false, false));
+        let (favs, t, n, _) = book.marks().unwrap();
         assert!(favs.is_empty(), "the old clip had no star; the leftover one goes");
-        assert_eq!(t.get(&key(&new)).map(|s| s.iter().cloned().collect::<Vec<_>>()), Some(vec!["Aces".to_string()]));
-        assert!(!t.contains_key(&key(&old)));
+        assert_eq!(t, [(key(&new), ["Aces".to_string()].into())].into());
         assert_eq!(n.keys().collect::<Vec<_>>(), [&key(&gone)], "the leftover note goes, others stay");
-        let p = prints();
-        assert_eq!(p.get(&key(&new)).map(String::as_str), Some("1:aa"));
-        assert!(!p.contains_key(&key(&old)));
+        assert_eq!(read_prints(&book.prints).unwrap(), [(key(&new), "1:aa".to_string())].into());
         // Renamed to its own name: nothing is dropped.
-        moved(&mut favs, &mut t, &mut n, &new, Some(&new), false);
-        assert!(t.contains_key(&key(&new)) && prints().contains_key(&key(&new)));
-        edit_store(&prints_file(), read_prints, |p| {
-            p.retain(|k, _| !k.starts_with(&key(&dir)));
-            true
-        });
+        assert!(book.moved(&new, Some(&new), false, false));
+        assert!(book.marks().unwrap().1.contains_key(&key(&new)) && read_prints(&book.prints).unwrap().len() == 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The scan thread's look for marked clips: fingerprints the marked clip into the fingerprints
@@ -2364,11 +3142,11 @@ mod tests {
             refind_saved(&marked, &clips.iter().collect::<Vec<_>>(), &[dir.as_path()], &Default::default())
         };
         assert!(scan().is_empty());
-        assert!(prints().contains_key(&key(&a)), "saved");
+        assert!(prints().unwrap().contains_key(&key(&a)), "saved");
         edit_store(&prints_file(), read_prints, |p| p.insert(key(&dir.join("other.mp4")), "1:aa".into()).is_none());
         std::fs::rename(&a, &to).unwrap();
         assert_eq!(scan(), vec![(a.clone(), to.clone())]);
-        assert!(prints().contains_key(&key(&dir.join("other.mp4"))), "an edit made meanwhile stays");
+        assert!(prints().unwrap().contains_key(&key(&dir.join("other.mp4"))), "an edit made meanwhile stays");
         edit_store(&prints_file(), read_prints, |p| {
             p.retain(|k, _| !k.starts_with(&key(&dir)));
             true
@@ -2424,6 +3202,293 @@ mod tests {
         assert_eq!(favs.iter().collect::<Vec<_>>(), [&key(upper)]);
     }
 
+    /// The marks in `dir`, as a new start finds them.
+    fn book_in(dir: &Path) -> Book {
+        Book::new(["favorites.json", "tags.json", "notes.json", "lost.json", "fingerprints.json"].map(|n| dir.join(n)))
+    }
+
+    /// Opens `file` so nothing else can, as a backup tool or antivirus may.
+    fn hold(file: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(file).unwrap()
+    }
+
+    /// A stars file another program holds is neither empty nor yesterday's: reading it is an error,
+    /// an edit leaves it as it is, and auto-cleanup holds off; let go, it reads as it was. Only no
+    /// file at all is empty. Temp files.
+    #[test]
+    fn a_held_store_is_never_taken_for_empty() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-held-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [favs, lost, filed] = ["favorites.json", "lost.json", "filed.json"].map(|n| dir.join(n));
+        // Each time as after a restart.
+        let stars = || cleanup_stars(&book_in(&dir), &filed, r"D:\Clips");
+        assert_eq!(read_favorites(&favs).unwrap().len(), 0, "a new user");
+        assert_eq!(stars().unwrap().len(), 0);
+        let text = r#"["D:\\Clips\\a.mp4","D:\\Clips\\new.mp4"]"#;
+        std::fs::write(&favs, text).unwrap();
+        std::fs::write(dir.join("favorites.json.bak"), r#"["D:\\Clips\\a.mp4"]"#).unwrap();
+        let held = hold(&favs);
+        assert!(read_favorites(&favs).is_err(), "held, not empty and not yesterday's");
+        assert!(!edit_store(&favs, read_favorites, |f| f.insert("b.mp4".into())), "not saved over");
+        assert!(stars().is_err(), "cleanup holds off");
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&favs).unwrap(), text);
+        assert_eq!(stars().unwrap().len(), 2, "read again once it's let go");
+        // The lost clips or the folder they're filed against held: cleanup can't tell either.
+        for f in [&lost, &filed] {
+            std::fs::write(f, if f == &lost { "[]" } else { r#""D:\\Clips""# }).unwrap();
+            let held = hold(f);
+            assert!(stars().is_err(), "{}", f.display());
+            drop(held);
+            assert!(stars().is_ok());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A damaged stars file reads from its backup, but auto-cleanup holds off until the user has seen
+    /// to them, as the newest stars may be missing; the damaged files are kept. With no backup it's an
+    /// error, never empty, until it's put back or deleted. Temp files.
+    #[test]
+    fn a_damaged_store_holds_cleanup() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-damaged-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [favs, lost, filed] = ["favorites.json", "lost.json", "filed.json"].map(|n| dir.join(n));
+        // Each time as after a restart.
+        let stars = || cleanup_stars(&book_in(&dir), &filed, r"D:\Clips");
+        std::fs::write(&favs, "[\"D:").unwrap();
+        assert!(read_favorites(&favs).unwrap_err().to_string().contains("damaged"));
+        assert!(!edit_store(&favs, read_favorites, |f| f.insert("b.mp4".into())), "not saved over");
+        std::fs::write(dir.join("favorites.json.bak"), r#"["D:\\Clips\\a.mp4"]"#).unwrap();
+        assert_eq!(read_favorites(&favs).unwrap().len(), 1, "the backup");
+        assert!(stars().is_err(), "the newest stars may be missing");
+        assert_eq!(std::fs::read_to_string(dir.join("favorites.bad.json")).unwrap(), "[\"D:");
+        // An archived clip or an import saves them: nobody has looked at them, also after a restart.
+        assert!(edit_store(&favs, read_favorites, |f| f.insert(r"E:\Archive\b.mp4".into())));
+        assert!(stars().unwrap_err().contains("backup"), "no save ends the hold by itself");
+        with_held(|held| held.remove(&favs));
+        assert!(stars().is_err(), "a restart doesn't either");
+        assert!(end_hold(&favs));
+        assert_eq!(stars().unwrap().len(), 2, "the user has seen to them: cleanup goes on");
+        // Damaged again: the copy kept the first time stays.
+        std::fs::write(&favs, "{").unwrap();
+        assert!(stars().is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("favorites.bad.json")).unwrap(), "[\"D:");
+        assert_eq!(std::fs::read_to_string(dir.join("favorites.bad.2.json")).unwrap(), "{");
+        assert!(edit_store(&favs, read_favorites, |_| true) && end_hold(&favs) && stars().is_ok());
+        // The list of lost clips from a backup: some starred ones may be missing from it.
+        std::fs::write(dir.join("lost.json.bak"), "[]").unwrap();
+        std::fs::write(&lost, "[\"D:").unwrap();
+        assert!(stars().is_err());
+        assert!(edit_store(&lost, read_favorites, |_| true) && stars().is_err());
+        assert!(end_hold(&lost) && stars().is_ok());
+        // What can be worked out again starts empty instead.
+        std::fs::write(&filed, "{").unwrap();
+        assert_eq!(read_filed(&filed), Ok(None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The holds' own file held or damaged never ends a hold: cleanup waits, a hold that couldn't be
+    /// written is once it can be, and a damaged file counts as a hold. Temp files.
+    #[test]
+    fn holds_outlast_their_file() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-holds-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (favs, holds) = (dir.join("favorites.json"), dir.join(holds_file().file_name().unwrap()));
+        let stars = || book_in(&dir).sure_stars();
+        std::fs::write(&favs, "[]").unwrap();
+        assert!(stars().is_ok() && !holds.exists(), "nothing to hold, nothing written");
+        std::fs::write(&holds, "{}").unwrap();
+        let busy = hold(&holds);
+        assert!(stars().is_err(), "it can't be told");
+        with_held(|held| held.insert(favs.clone()));
+        assert!(!end_hold(&favs), "said, not taken for done");
+        assert!(with_held(|held| held.contains(&favs)), "and the window still says it's held");
+        drop(busy);
+        assert!(stars().is_err() && std::fs::read_to_string(&holds).unwrap().contains("favorites.json"));
+        assert!(end_hold(&favs) && stars().is_ok());
+        std::fs::remove_file(holds.with_extension("json.bak")).unwrap();
+        std::fs::write(&holds, "{").unwrap();
+        assert!(stars().is_err(), "it may have held them");
+        assert!(end_hold(&favs) && stars().is_ok());
+        assert!(held(&dir.join("lost.json")).unwrap(), "or the lost clips");
+        let mut clock = None;
+        assert!(!clock_steady_in(&holds, &mut clock, SystemTime::now(), std::time::Instant::now()), "or the clock");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Stars that couldn't be read are never saved over, whatever else is changed, moved or closed: the
+    /// copy in memory was never the stars. Temp files.
+    #[test]
+    fn unread_stars_survive_the_close() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-unread-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, text) = (Path::new(r"D:\Clips\a.mp4"), r#"["D:\\Clips\\a.mp4"]"#);
+        std::fs::write(dir.join("favorites.json"), text).unwrap();
+        let book = book_in(&dir);
+        let busy = hold(&dir.join("favorites.json"));
+        let (favs, tags, ..) = book.load();
+        assert!(favs.is_err() && tags.is_ok() && book.marks().is_none());
+        assert!(!book.change(true, |m| set_tag(m.tags, a, "Aces", true)), "not changed");
+        book.moved(a, None, false, true);
+        drop(busy);
+        book.close();
+        assert_eq!(std::fs::read_to_string(dir.join("favorites.json")).unwrap(), text);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing else was written");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The window's save fails, the archive moves a clip, and the app closes with a file held or not, in
+    /// every order: the next start has every star, tag, note and lost clip, under the clip's new place.
+    /// Temp files.
+    #[test]
+    fn no_mark_is_lost_in_any_order() {
+        let (a, b, to) = (Path::new(r"D:\Clips\a.mp4"), Path::new(r"D:\Clips\b.mp4"), Path::new(r"E:\Archive\a.mp4"));
+        let key = |p: &Path| p.display().to_string();
+        // Which file is held, and when it's held and let go: before step n of the four below.
+        for name in ["favorites.json", "tags.json", "notes.json", "lost.json"] {
+            for (from, until) in [(0, 1), (0, 2), (0, 3), (0, 4), (1, 2), (1, 4), (2, 3), (2, 4), (3, 4)] {
+                for archive_first in [false, true] {
+                    let dir = std::env::temp_dir().join(format!("instant-replay-orders-{}", crate::config::random_hex()));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let what = format!("{name} held from {from} until {until}, archive first: {archive_first}");
+                    let book = book_in(&dir);
+                    assert!(book.load().0.is_ok());
+                    assert!(book.change(false, |m| {
+                        m.favs.insert(key(a));
+                        set_tag(m.tags, a, "Aces", true);
+                        set_note(m.notes, a, "clutch");
+                        m.lost.insert("x".into());
+                    }));
+                    let archive = || _ = book.moved(a, Some(to), false, true);
+                    let window = || {
+                        _ = book.change(true, |m| {
+                            m.favs.insert(key(b));
+                            set_tag(m.tags, b, "Funny", true);
+                            set_note(m.notes, b, "oops");
+                            m.lost.insert("y".into());
+                        })
+                    };
+                    let mut busy = None;
+                    for step in 0..4 {
+                        if step == until {
+                            busy = None;
+                        }
+                        if step == from {
+                            busy = Some(hold(&dir.join(name)));
+                        }
+                        match step {
+                            0 if archive_first => archive(),
+                            0 => window(),
+                            1 if archive_first => window(),
+                            1 => archive(),
+                            // The try every few seconds.
+                            2 => _ = book.save(true),
+                            _ => book.close(),
+                        }
+                    }
+                    drop(busy);
+                    let want: Marks = (
+                        [key(to), key(b)].into(),
+                        [(key(to), ["Aces".to_string()].into()), (key(b), ["Funny".to_string()].into())].into(),
+                        [(key(to), "clutch".to_string()), (key(b), "oops".to_string())].into(),
+                        ["x".to_string(), "y".to_string()].into(),
+                    );
+                    let next = book_in(&dir);
+                    assert!(next.load().0.is_ok());
+                    assert_eq!(next.marks(), Some(want.clone()), "{what}");
+                    // What was kept beside a held file goes in it, and isn't read again after that.
+                    assert!(next.save(false) && !next.unsaved(), "{what}");
+                    assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().contains("late")), "{what}");
+                    assert_eq!((read_favorites(&dir.join("favorites.json")).unwrap(), read_tags(&dir.join("tags.json")).unwrap(), read_notes(&dir.join("notes.json")).unwrap(), read_favorites(&dir.join("lost.json")).unwrap()), want, "{what}");
+                    std::fs::remove_dir_all(&dir).unwrap();
+                }
+            }
+        }
+    }
+
+    /// What a close kept beside a held file is used although the clock went back since the file was
+    /// written, and not once the file was written after it. Damaged, it holds auto-cleanup like a
+    /// backup, as the newest stars were in it. Temp files.
+    #[test]
+    fn what_a_close_kept_outlasts_the_clock() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-late-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (favs, late) = (dir.join("favorites.json"), dir.join("favorites.late.json"));
+        let write_at = |at: SystemTime| std::fs::File::options().write(true).open(&favs).unwrap().set_modified(at).unwrap();
+        std::fs::write(&favs, r#"["a"]"#).unwrap();
+        // Written while the clock was two days ahead.
+        write_at(SystemTime::now() + std::time::Duration::from_secs(172_800));
+        let close = || {
+            let book = book_in(&dir);
+            assert!(book.load().0.is_ok());
+            let busy = hold(&favs);
+            assert!(!book.change(true, |m| _ = m.favs.insert("b".into())));
+            book.close();
+            drop(busy);
+        };
+        close();
+        assert_eq!(book_in(&dir).load().0.unwrap().len(), 2, "the newest star");
+        // The user put the file back themselves meanwhile.
+        write_at(SystemTime::now());
+        assert_eq!(book_in(&dir).load().0.unwrap().len(), 1, "written since");
+        close();
+        std::fs::write(&late, "[").unwrap();
+        crate::kept::set_written(&late, std::fs::metadata(&favs).unwrap().modified().unwrap()).unwrap();
+        let book = book_in(&dir);
+        assert_eq!(book.load().0.unwrap().len(), 1, "all that's left");
+        assert!(book.sure_stars().unwrap_err().contains("backup"), "the newest star is missing");
+        // Closed twice with the file held: the second one's backup goes too, once they're saved.
+        std::fs::write(late.with_extension("json.bak"), "[]").unwrap();
+        assert!(book.save_stars_again(false) && !late.exists() && !late.with_extension("json.bak").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The archive's thread doesn't wait for a held file, which would keep the window's saves waiting
+    /// too; the cleanup thread's next look saves it, so also in the tray. Temp files.
+    #[test]
+    fn a_held_save_is_done_later_without_the_window() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-waiting-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (favs, a, to) = (dir.join("favorites.json"), Path::new(r"D:\Clips\a.mp4"), Path::new(r"E:\Archive\a.mp4"));
+        std::fs::write(&favs, r#"["D:\\Clips\\a.mp4"]"#).unwrap();
+        let book = book_in(&dir);
+        assert!(book.load().0.is_ok());
+        let busy = hold(&favs);
+        assert!(!book.moved(a, Some(to), false, true) && book.unsaved());
+        drop(busy);
+        save_waiting(&book);
+        assert!(!book.unsaved());
+        assert_eq!(read_favorites(&favs).unwrap().into_iter().collect::<Vec<_>>(), [r"E:\Archive\a.mp4"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Neither the window nor closing the app stands still for a held file. Temp files.
+    #[test]
+    fn a_quick_save_is_quick() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-marks-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("favorites.json"), "[]").unwrap();
+        let book = book_in(&dir);
+        assert!(book.load().0.is_ok());
+        let busy = hold(&dir.join("favorites.json"));
+        // The quickest of a few, as the tests share the lock and the disk.
+        let took = (0..5).map(|i| {
+            let started = std::time::Instant::now();
+            assert!(!book.change(true, |m| _ = m.favs.insert(i.to_string())));
+            started.elapsed()
+        });
+        assert!(took.min().unwrap() < std::time::Duration::from_millis(600));
+        let took = (0..5).map(|_| {
+            let started = std::time::Instant::now();
+            book.close();
+            started.elapsed()
+        });
+        assert!(took.min().unwrap() < std::time::Duration::from_millis(600));
+        drop(busy);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Edits from several threads at once all land: each reads, changes and saves under one lock.
     /// In a temp file.
     #[test]
@@ -2431,7 +3496,7 @@ mod tests {
         let dir = std::env::temp_dir().join("instant-replay-edit-store");
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("store.json");
-        let read = |f: &Path| load_json::<std::collections::BTreeMap<String, u32>>(f);
+        let read = |f: &Path| read_store::<std::collections::BTreeMap<String, u32>>(f);
         let threads: Vec<_> = (0..8u32)
             .map(|i| {
                 let file = file.clone();
@@ -2445,7 +3510,7 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        assert_eq!(read(&file).len(), 40);
+        assert_eq!(read(&file).unwrap().len(), 40);
         // Nothing changed: not saved again.
         let before = std::fs::metadata(&file).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2470,9 +3535,9 @@ mod tests {
         assert_eq!(n[&b.display().to_string()].chars().count(), NOTE_MAX);
         set_note(&mut n, &b, "   ");
         assert!(!n.contains_key(&b.display().to_string()), "an empty note takes it off");
-        assert_eq!(read_notes(&file), Notes::new(), "no file yet: no notes (as on an older install)");
-        write_notes(&file, &n);
-        assert_eq!(read_notes(&file), n);
+        assert_eq!(read_notes(&file).unwrap(), Notes::new(), "no file yet: no notes (as on an older install)");
+        save_json(&file, &n);
+        assert_eq!(read_notes(&file).unwrap(), n);
         // Renamed outside the app: found by its fingerprint, and the note goes with it.
         std::fs::write(&a, (0..100_000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>()).unwrap();
         let marked: std::collections::BTreeSet<String> = n.keys().cloned().collect();
@@ -2510,7 +3575,7 @@ mod tests {
     #[test]
     fn cleanup_only_recycles_what_the_bin_takes() {
         let gb = 1u64 << 30;
-        let ok = Bin { drive: Drive::Fixed, volume: true, answers: true, policy_off: false, nuke: false, max: Some(10 * gb), share: Some(50 * gb) };
+        let ok = Bin { drive: Drive::Fixed, volume: true, answers: true, policy_off: false, nuke: false, max: Some(10 * gb), share: Some(50 * gb), used: 0 };
         assert_eq!(bin_refuses(ok, 2 * gb), None);
         assert_eq!(bin_refuses(Bin { max: Some(2 * gb), ..ok }, 2 * gb), None, "just fits");
         let too_big = bin_refuses(Bin { max: Some(gb), ..ok }, 2 * gb).unwrap();
@@ -2612,12 +3677,68 @@ mod tests {
             Ok(())
         };
         let mut done = Vec::new();
-        cleanup_pass(vec![a.clone(), b.clone(), c.clone()], &mut skipped, || favs.borrow().clone(), recycle, |p| done.push(p.to_path_buf()));
+        cleanup_pass([&a, &b, &c].map(|p| (p.clone(), 1)).into(), &mut skipped, || Ok(favs.borrow().clone()), |_| None, recycle, |p| done.push(p.to_path_buf()));
         assert_eq!(*recycled.borrow(), vec![a.clone()]);
         assert_eq!(done, vec![a.clone()]);
         assert!(skipped.contains(&c) && !skipped.contains(&b));
+        // The stars can't be told any more: nothing else goes, and nothing is given up on.
+        cleanup_pass(vec![(b.clone(), 1)], &mut skipped, || Err("held".into()), |_| None, |_| unreachable!(), |_| {});
+        assert!(!skipped.contains(&b));
         // The next pass doesn't try c again.
-        cleanup_pass(vec![c.clone()], &mut skipped, || favs.borrow().clone(), |_| unreachable!(), |_| {});
+        cleanup_pass(vec![(c.clone(), 1)], &mut skipped, || Ok(favs.borrow().clone()), |_| None, |_| unreachable!(), |_| {});
+    }
+
+    /// A pass bigger than the Recycle Bin stops before Windows would drop what's in it, whether or
+    /// not Windows' own count keeps up, and goes on once there's room. A full bin on one drive
+    /// doesn't hold back another's, and a clip no bin takes is refused, not waited for. Nothing
+    /// real is moved: the bins are made up.
+    #[test]
+    fn cleanup_stops_when_the_bin_is_full() {
+        let gb = 1u64 << 30;
+        let empty = Bin { drive: Drive::Fixed, volume: true, answers: true, policy_off: false, nuke: false, max: Some(10 * gb), share: None, used: 0 };
+        assert_eq!(bin_room(empty, 0), 10 * gb);
+        assert!(bin_room(Bin { used: 6 * gb, ..empty }, 0) < 4 * gb, "a little stays free");
+        assert_eq!(bin_room(Bin { used: 12 * gb, ..empty }, 0), 0);
+        let clip = |n: u32| (PathBuf::from(format!(r"D:\Clips\{n}.mp4")), 3 * gb);
+        for keeps_up in [true, false] {
+            // 2 GB of the user's own things are in D:'s bin already.
+            let (d, moved) = (std::cell::Cell::new(2 * gb), std::cell::RefCell::new(Vec::new()));
+            let shown = std::cell::Cell::new(d.get());
+            let bin = |p: &Path| {
+                let on_d = p.starts_with(r"D:\");
+                Some((if on_d { "d" } else { "e" }.to_string(), Bin { used: if on_d { shown.get() } else { 0 }, ..empty }))
+            };
+            let recycle = |p: &Path| {
+                if p.starts_with(r"D:\") {
+                    d.set(d.get() + 3 * gb);
+                    assert!(d.get() <= 10 * gb, "Windows would drop the oldest in the bin");
+                    if keeps_up {
+                        shown.set(d.get());
+                    }
+                }
+                anyhow::ensure!(!p.ends_with("huge.mp4"), "bigger than the bin");
+                moved.borrow_mut().push(p.display().to_string());
+                Ok(())
+            };
+            let mut skipped = std::collections::HashSet::new();
+            let huge = PathBuf::from(r"E:\Clips\huge.mp4");
+            let plan = vec![clip(1), clip(2), clip(3), (PathBuf::from(r"D:\Clips\small.mp4"), 1), (PathBuf::from(r"E:\Clips\4.mp4"), gb), (huge.clone(), 11 * gb)];
+            let waiting = cleanup_pass(plan, &mut skipped, || Ok(Default::default()), bin, recycle, |_| {});
+            assert_eq!(waiting, 2, "the third, and the small one after it: the oldest go first");
+            assert_eq!(*moved.borrow(), [r"D:\Clips\1.mp4", r"D:\Clips\2.mp4", r"E:\Clips\4.mp4"]);
+            assert_eq!(skipped, [huge].into(), "one that waits isn't given up on");
+            // The user emptied it: the next pass goes on.
+            d.set(0);
+            shown.set(0);
+            assert_eq!(cleanup_pass(vec![clip(3)], &mut skipped, || Ok(Default::default()), bin, recycle, |_| {}), 0);
+            assert_eq!(moved.borrow().len(), 4);
+            // It fills up between the look at it and the move: that drive's clips wait, too.
+            let full = |p: &Path| if p.starts_with(r"D:\") { Err(BinFull.into()) } else { Ok(()) };
+            skipped.clear();
+            let plan = vec![clip(1), clip(2), (PathBuf::from(r"E:\Clips\4.mp4"), gb)];
+            assert_eq!(cleanup_pass(plan, &mut skipped, || Ok(Default::default()), bin, full, |_| {}), 2);
+            assert!(skipped.is_empty(), "not given up on until the next start");
+        }
     }
 
     #[test]
@@ -2648,7 +3769,7 @@ mod tests {
     fn cleanup_picks_oldest_and_spares_favorites() {
         let now = SystemTime::now();
         let hours = |h: u64| now - std::time::Duration::from_secs(h * 3600);
-        let clip = |name: &str, gb: u64, modified| Clip { path: PathBuf::from(name), name: name.into(), bytes: gb << 30, modified, group: None, is_picture: false };
+        let clip = |name: &str, gb: u64, modified| Clip { path: PathBuf::from(name), name: name.into(), bytes: gb << 30, modified, since: modified, group: None, is_picture: false };
         let clips = vec![
             clip("new", 5, now - std::time::Duration::from_secs(60)),
             clip("a", 2, hours(1)),
@@ -2657,7 +3778,7 @@ mod tests {
             clip("c", 2, hours(60)),
         ];
         let favs = ["fav".to_string()].into();
-        let names = |rule| cleanup_plan(&clips, &favs, rule, now).iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
+        let names = |rule| cleanup_plan(&clips, &favs, &Recycled::new(), rule, now).iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
         // 11 GB besides the favorite; under 8 GB means the two oldest go. The new clip is never picked.
         assert_eq!(names(Cleanup { max_bytes: Some(8 << 30), max_age: None }), ["c", "b"]);
         assert_eq!(names(Cleanup { max_bytes: Some(1 << 30), max_age: None }), ["c", "b", "a"]);
@@ -2666,11 +3787,108 @@ mod tests {
         assert!(names(Cleanup::default()).is_empty());
     }
 
+    /// An old video copied into the clips folder is new there: made on disk with an old modified
+    /// date, neither auto-cleanup nor the archive takes it until it's been there as long.
+    #[test]
+    fn an_old_video_copied_in_is_new() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-copied-in-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = std::time::Duration::from_secs(86_400);
+        std::fs::write(dir.join("a.mp4"), b"clip").unwrap();
+        std::fs::File::options().write(true).open(dir.join("a.mp4")).unwrap().set_modified(SystemTime::now() - 400 * day).unwrap();
+        let clips = list(&dir.to_string_lossy(), usize::MAX);
+        let rule = Cleanup { max_bytes: Some(1), max_age: Some(30 * day) };
+        let taken = |now| (cleanup_plan(&clips, &Default::default(), &Recycled::new(), rule, now).len(), archive_plan(&clips, 30 * day, now).len());
+        assert_eq!(taken(SystemTime::now()), (0, 0));
+        assert_eq!(taken(SystemTime::now() + 31 * day), (1, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A clip auto-cleanup recycled and the user put back (its dates and size as they were, its name
+    /// maybe not) isn't taken again, also after a restart, and doesn't count toward the size. One
+    /// that couldn't be saved is still known, and saved the next time. Temp files.
+    #[test]
+    fn a_restored_clip_stays() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-restored-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("recycled.json");
+        let now = SystemTime::now();
+        let clip = |name: &str, days: u64| {
+            let modified = now - std::time::Duration::from_secs(days * 86_400);
+            Clip { path: name.into(), name: name.into(), bytes: 1 << 30, modified, since: modified, group: None, is_picture: false }
+        };
+        let rule = Cleanup { max_bytes: Some(1 << 30), max_age: None };
+        let known = Mutex::new(Recycled::new());
+        known.lock().unwrap().insert(recycled_mark(&clip("a.mp4", 9)));
+        sync_recycled(&file, &known).unwrap();
+        // The next start.
+        let known = Mutex::new(Recycled::new());
+        let before = sync_recycled(&file, &known).unwrap();
+        let clips = [clip("a (put back).mp4", 9), clip("b.mp4", 8), clip("c.mp4", 7)];
+        assert_eq!(cleanup_plan(&clips, &Default::default(), &before, rule, now), [PathBuf::from("b.mp4")]);
+        // Held: cleanup skips its pass, and what's added meanwhile isn't forgotten.
+        let held = hold(&file);
+        known.lock().unwrap().insert(recycled_mark(&clips[1]));
+        assert!(sync_recycled(&file, &known).is_err());
+        drop(held);
+        assert_eq!(sync_recycled(&file, &known).unwrap().len(), 2);
+        assert_eq!(read_store::<Recycled>(&file).unwrap().len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The clock set a year ahead (or back) stops the passes for an hour after the last change; a
+    /// long sleep, or Windows setting it right by seconds, doesn't.
+    #[test]
+    fn a_clock_jump_holds_the_passes() {
+        let secs = std::time::Duration::from_secs;
+        let (now, at) = (SystemTime::now(), std::time::Instant::now());
+        let mut clock = Clock::resume(None, now, at);
+        assert!(clock.steady(now + secs(60), at + secs(60)));
+        assert!(clock.steady(now + secs(40_000 + 20), at + secs(40_000)), "slept; set right by 20 s");
+        let year = secs(365 * 86_400);
+        assert!(!clock.steady(now + year + secs(40_060), at + secs(40_060)));
+        assert!(!clock.steady(now + year + secs(40_120), at + secs(40_120)), "still wrong a minute later");
+        assert!(!clock.steady(now + secs(40_180), at + secs(40_180)), "set right: that's a change too");
+        assert!(clock.steady(now + secs(43_800), at + secs(43_800)));
+    }
+
+    /// A clock that's wrong when the app starts, and a wait cut short by closing the app: the passes
+    /// wait the rest of the hour, short runs added up. Each start is made up. Temp file.
+    #[test]
+    fn a_clock_hold_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-clock-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("holds.json");
+        let secs = std::time::Duration::from_secs;
+        let (now, at) = (SystemTime::now(), std::time::Instant::now());
+        // Looks once a minute from a new start with the clock at `start`; the last one's answer.
+        let run = |start: SystemTime, minutes: u64| {
+            let mut clock = None;
+            (0..=minutes).map(|m| clock_steady_in(&file, &mut clock, start + secs(m * 60), at + secs(m * 60))).last().unwrap()
+        };
+        let day = secs(86_400);
+        assert!(run(now, 10), "the first start ever");
+        assert!(run(now + day * 7, 10), "used once a week");
+        assert!(!run(now + day * 365, 20), "a year ahead at start");
+        assert!(!run(now + day * 365 + secs(1500), 20), "a restart goes on waiting");
+        assert!(run(now + day * 365 + secs(3000), 25), "an hour in all");
+        assert!(!run(now + day * 8, 59), "set right while the app was closed: that's a change too");
+        assert!(run(now + day * 8 + secs(3600), 5));
+        // Held: whether a wait was running can't be told.
+        let busy = hold(&file);
+        assert!(!run(now + day * 9, 0));
+        drop(busy);
+        assert!(run(now + day * 9, 0));
+        // Nonsense in it is a change, not a crash.
+        assert!(!Clock::resume(Some((u64::MAX, u64::MAX)), now, at).wait.is_zero());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn archive_picks_old_clips_oldest_first() {
         let now = SystemTime::now();
         let days = |d: u64| now - std::time::Duration::from_secs(d * 86_400);
-        let clip = |name: &str, modified| Clip { path: PathBuf::from(name), name: name.into(), bytes: 1, modified, group: None, is_picture: false };
+        let clip = |name: &str, modified| Clip { path: PathBuf::from(name), name: name.into(), bytes: 1, modified, since: modified, group: None, is_picture: false };
         let clips = vec![clip("new", now), clip("b", days(10)), clip("a", days(40)), clip("c", days(6))];
         let names = |d: u64| archive_plan(&clips, std::time::Duration::from_secs(d * 86_400), now).iter().map(|c| c.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(7), ["a", "b"]);
@@ -2707,6 +3925,130 @@ mod tests {
     }
 
     /// A new clip gets the game in front of its name, also when it stays in the same folder.
+    /// To another drive, the clip is only removed once its copy is flushed to the disk and checked:
+    /// with either not so, there's no copy under its name and the clip stays. Temp files.
+    #[test]
+    fn a_copy_is_flushed_and_checked_before_it_counts() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-flush-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (clip, dest) = (dir.join("a.mp4"), dir.join("copy.mp4"));
+        std::fs::write(&clip, b"clip").unwrap();
+        let left = || (clip.exists(), dest.exists(), dir.join("copy.mp4.part").exists());
+        assert!(copy_checked(&clip, &dest, |_| Err(std::io::Error::from_raw_os_error(50))).is_err(), "the drive can't flush");
+        assert_eq!(left(), (true, false, false));
+        // Same size, other bytes: what a drive that lost some of it leaves.
+        assert!(copy_checked(&clip, &dest, |part| std::fs::write(part, b"clxp")).is_err(), "it reads back different");
+        assert_eq!(left(), (true, false, false));
+        copy_then_remove(&clip, &dest).unwrap();
+        assert_eq!(left(), (false, true, false));
+        // A file that got the name while it was copied stays, and so does the clip.
+        std::fs::write(&clip, b"clip").unwrap();
+        std::fs::remove_file(&dest).unwrap();
+        let taken = copy_checked(&clip, &dest, |_| std::fs::write(&dest, b"theirs")).unwrap_err();
+        assert_eq!((taken.kind(), left()), (std::io::ErrorKind::AlreadyExists, (true, true, false)));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+        // A read-only clip goes too, and its copy stays read-only.
+        std::fs::remove_file(&dest).unwrap();
+        set_read_only(&clip, true).unwrap();
+        assert!(copy_checked(&clip, &dest, |_| Err(std::io::Error::from_raw_os_error(112))).is_err());
+        assert_eq!(left(), (true, false, false), "nothing left of a copy cut short");
+        copy_then_remove(&clip, &dest).unwrap();
+        assert_eq!(left(), (false, true, false));
+        assert!(std::fs::metadata(&dest).unwrap().permissions().readonly());
+        set_read_only(&dest, false).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file that gets the free name just before the move stays, on the same drive and on another:
+    /// the clip takes the next name. Also at a path past Windows' old limit. Temp files.
+    #[test]
+    fn a_move_never_replaces_a_file_that_appeared() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-appeared-{}", crate::config::random_hex()));
+        let to = dir.join("n".repeat(120)).join("n".repeat(120));
+        std::fs::create_dir_all(&to).unwrap();
+        let clip = dir.join("a.mp4");
+        for other_drive in [false, true] {
+            std::fs::write(&clip, b"clip").unwrap();
+            let _ = std::fs::remove_file(to.join("a.mp4"));
+            let _ = std::fs::remove_file(to.join("a (2).mp4"));
+            let new = move_into_by(&clip, &to, "", |from, dest| {
+                if dest.ends_with("a.mp4") {
+                    std::fs::write(dest, b"theirs").unwrap();
+                }
+                if other_drive { Err(std::io::ErrorKind::CrossesDevices.into()) } else { move_new(from, dest) }
+            })
+            .unwrap();
+            assert_eq!(new, to.join("a (2).mp4"));
+            assert_eq!((std::fs::read(to.join("a.mp4")).unwrap(), std::fs::read(&new).unwrap()), (b"theirs".to_vec(), b"clip".to_vec()));
+            assert!(!clip.exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The archive's drive dropping or filling up partway ends the pass with the backlog kept, and
+    /// the next pass goes on with it; a clip that's open somewhere is only skipped itself. Nothing
+    /// is moved: the drive is made up.
+    #[test]
+    fn archive_keeps_the_backlog_when_its_drive_drops() {
+        let plan = || ["a", "b", "c", "d"].map(|n| (PathBuf::from(n), PathBuf::from("to"))).to_vec();
+        let mut skipped = std::collections::HashSet::new();
+        // (what the third clip fails with, whether the folder is there after, why the pass stopped)
+        for (code, there, stop) in [(64, true, ArchiveStop::Gone), (3, false, ArchiveStop::Gone), (112, true, ArchiveStop::Full), (5, true, ArchiveStop::Denied), (19, true, ArchiveStop::Denied)] {
+            let mut done = Vec::new();
+            let shift = |p: &Path, dir: &Path| match p.to_str().unwrap() {
+                "a" => Err(std::io::Error::from_raw_os_error(32)),
+                "c" => Err(std::io::Error::from_raw_os_error(code)),
+                "d" => panic!("the pass went on after its drive failed ({code})"),
+                _ => Ok(dir.join(p)),
+            };
+            // While a's failure is looked at, the drive is still there.
+            let looks = std::cell::Cell::new(0);
+            let there = || {
+                looks.set(looks.get() + 1);
+                there || looks.get() == 1
+            };
+            skipped.clear();
+            let got = archive_pass(plan(), &mut skipped, || Ok(()), there, || false, shift, |old, _| done.push(old.to_path_buf()));
+            assert_eq!(got, Some(stop), "{code}");
+            assert_eq!(done, [PathBuf::from("b")]);
+            assert_eq!(skipped, [PathBuf::from("a")].into(), "only the clip that's open");
+        }
+        // One game folder there is locked, the archive itself isn't: only its clip is left.
+        let mut done = Vec::new();
+        let shift = |p: &Path, dir: &Path| if p == Path::new("a") { Err(std::io::Error::from_raw_os_error(5)) } else { Ok(dir.join(p)) };
+        skipped.clear();
+        assert_eq!(archive_pass(plan(), &mut skipped, || Ok(()), || true, || true, shift, |old, _| done.push(old.to_path_buf())), None);
+        assert_eq!((done.len(), skipped.len()), (3, 1));
+        // Back: the next pass goes on with the rest.
+        let mut done = Vec::new();
+        assert_eq!(archive_pass(plan()[2..].to_vec(), &mut skipped, || Ok(()), || true, || true, |p, dir| Ok(dir.join(p)), |old, _| done.push(old.to_path_buf())), None);
+        assert_eq!(done, [PathBuf::from("c"), PathBuf::from("d")]);
+        // The stars can't be read: nothing goes without them.
+        let got = archive_pass(plan(), &mut skipped, || Err("held".into()), || true, || true, |_, _| unreachable!(), |_, _| {});
+        assert_eq!(got, Some(ArchiveStop::Unread("held".into())));
+        assert_eq!(archive_stop(&std::io::ErrorKind::Unsupported.into(), true, || true), Some(ArchiveStop::NoFlush));
+        // Access denied with the archive fine is about that clip.
+        assert_eq!(archive_stop(&std::io::Error::from_raw_os_error(5), true, || true), None);
+        let dir = std::env::temp_dir().join(format!("instant-replay-can-write-{}", crate::config::random_hex()));
+        assert!(!can_write(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(can_write(&dir) && std::fs::read_dir(&dir).unwrap().count() == 0, "nothing left behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An archive folder whose drive couldn't flush is tried again once it's picked again.
+    #[test]
+    fn a_new_archive_folder_is_tried() {
+        let rule = |dir: &str| Some(Archive { dir: dir.into(), after: GRACE });
+        set_archive("", "", rule("A"));
+        *NO_FLUSH.lock().unwrap() = Some("A".into());
+        set_archive("", "", rule("A"));
+        assert!(NO_FLUSH.lock().unwrap().is_some(), "the same folder");
+        set_archive("", "", rule("B"));
+        assert!(NO_FLUSH.lock().unwrap().is_none());
+        set_archive("", "", None);
+    }
+
     #[test]
     fn saved_clip_gets_game_name() {
         let dir = std::env::temp_dir().join("instant-replay-game-name");
@@ -2802,13 +4144,13 @@ mod tests {
         let file = dir.join("tags.json");
         let mut tags = Tags::new();
         set_tag(&mut tags, Path::new("a.mp4"), "Aces", true);
-        write_tags(&file, &tags);
+        save_json(&file, &tags);
         set_tag(&mut tags, Path::new("b.mp4"), "Funny", true);
-        write_tags(&file, &tags);
-        assert_eq!(read_tags(&file), tags);
+        save_json(&file, &tags);
+        assert_eq!(read_tags(&file).unwrap(), tags);
         assert!(!dir.join("tags.json.tmp").exists());
         std::fs::write(&file, b"{\"a.mp4\": [\"Ac").unwrap();
-        assert_eq!(read_tags(&file).len(), 1, "the backup, from before the second save");
+        assert_eq!(read_tags(&file).unwrap().len(), 1, "the backup, from before the second save");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2819,6 +4161,9 @@ mod tests {
         assert_eq!(folder_name_from_title("Counter-Strike 2"), "Counter-Strike 2");
         assert_eq!(folder_name_from_title(""), "Desktop");
         assert_eq!(folder_name_from_title("Program Manager"), "Desktop");
+        // The firewall's prompt on Windows 11 and 10.
+        assert_eq!(folder_name_from_title("Windows Security"), "Desktop");
+        assert_eq!(folder_name_from_title("Windows Security Alert"), "Desktop");
         assert_eq!(folder_name_from_title("a?b*c"), "abc");
         // Never a folder outside the clips folder.
         assert_eq!(folder_name_from_title(".. . - Google Chrome"), "Desktop");
@@ -2858,20 +4203,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (favs, tags, notes) = (dir.join("favorites.json"), dir.join("tags.json"), dir.join("notes.json"));
         std::fs::write(&favs, r#"["D:/Clips/a.mp4", "d:\\clips\\A.mp4", "\\\\?\\D:\\Clips\\b.mp4"]"#).unwrap();
-        assert_eq!(read_favorites(&favs), [r"D:\Clips\a.mp4".to_string(), r"D:\Clips\b.mp4".to_string()].into());
+        assert_eq!(read_favorites(&favs).unwrap(), [r"D:\Clips\a.mp4".to_string(), r"D:\Clips\b.mp4".to_string()].into());
         std::fs::write(&tags, r#"{"D:/Clips/a.mp4": ["Aces"], "d:\\clips\\A.mp4": ["Funny"]}"#).unwrap();
-        let t = read_tags(&tags);
+        let t = read_tags(&tags).unwrap();
         assert_eq!(t.len(), 1);
         assert_eq!(t[r"D:\Clips\a.mp4"].iter().collect::<Vec<_>>(), ["Aces", "Funny"]);
         std::fs::write(&notes, r#"{"D:/Clips/a.mp4": "first", "d:\\clips\\A.mp4": "second"}"#).unwrap();
-        assert_eq!(read_notes(&notes).into_iter().collect::<Vec<_>>(), [(r"D:\Clips\a.mp4".to_string(), "first".to_string())]);
+        assert_eq!(read_notes(&notes).unwrap().into_iter().collect::<Vec<_>>(), [(r"D:\Clips\a.mp4".to_string(), "first".to_string())]);
         // Saved again, the tidy keys are what's written.
-        write_tags(&tags, &t);
+        save_json(&tags, &t);
         assert!(std::fs::read_to_string(&tags).unwrap().contains(r#""D:\\Clips\\a.mp4""#));
         // The file broken: yesterday's copy (.json.bak) loads the same way.
         std::fs::write(dir.join("favorites.json.bak"), r#"["D:/Clips/c.mp4"]"#).unwrap();
         std::fs::write(&favs, b"[\"D:").unwrap();
-        assert_eq!(read_favorites(&favs), [r"D:\Clips\c.mp4".to_string()].into());
+        assert_eq!(read_favorites(&favs).unwrap(), [r"D:\Clips\c.mp4".to_string()].into());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2909,32 +4254,32 @@ mod tests {
     fn failed_store_save_keeps_the_old_filed_folder() {
         let dir = std::env::temp_dir().join(format!("instant-replay-refile-{}", crate::config::random_hex()));
         std::fs::create_dir_all(&dir).unwrap();
-        let names = ["favorites.json", "tags.json", "notes.json", "fingerprints.json"].map(|n| dir.join(n));
-        let files = names.each_ref().map(PathBuf::as_path);
-        let filed = dir.join("filed.json");
-        std::fs::write(files[0], r#"["D:\\Old\\a.mp4"]"#).unwrap();
+        let (favs, filed) = (dir.join("favorites.json"), dir.join("filed.json"));
+        std::fs::write(&favs, r#"["D:\\Old\\a.mp4"]"#).unwrap();
         assert!(save_json(&filed, &r"D:\Old".to_string()));
         let moves = [(r"D:\Old\a.mp4".to_string(), r"E:\New\a.mp4".to_string())];
         // The stars can't be saved: a folder stands where their new file is written first.
-        let block = files[0].with_extension("json.tmp");
+        let block = favs.with_extension("json.tmp");
         std::fs::create_dir_all(&block).unwrap();
-        let mut favs = read_favorites(files[0]);
-        let saved = rekey_in(files, &mut favs, &mut Tags::new(), &mut Notes::new(), &moves);
+        let book = book_in(&dir);
+        assert!(book.load().0.is_ok());
+        let saved = book.rekey(&moves);
         assert!(!saved);
         assert!(!save_filed_in(&filed, r"E:\New", saved));
-        assert_eq!(read_filed(&filed).as_deref(), Some(r"D:\Old"));
-        assert!(unfiled(read_filed(&filed).as_deref(), r"E:\New"), "auto-cleanup holds off in the new folder");
-        assert_eq!(read_favorites(files[0]), [r"D:\Old\a.mp4".to_string()].into(), "the stars on disk are as they were");
+        assert_eq!(read_filed(&filed).unwrap().as_deref(), Some(r"D:\Old"));
+        assert!(cleanup_stars(&book, &filed, r"E:\New").is_err(), "auto-cleanup holds off in the new folder");
+        assert_eq!(read_favorites(&favs).unwrap(), [r"D:\Old\a.mp4".to_string()].into(), "the stars on disk are as they were");
         // Saved the next time: the new folder is recorded.
         std::fs::remove_dir(&block).unwrap();
-        let mut favs = read_favorites(files[0]);
-        let saved = rekey_in(files, &mut favs, &mut Tags::new(), &mut Notes::new(), &moves);
+        let book = book_in(&dir);
+        assert!(book.load().0.is_ok());
+        let saved = book.rekey(&moves);
         assert!(saved);
         assert!(save_filed_in(&filed, r"E:\New", saved));
-        assert_eq!(read_filed(&filed).as_deref(), Some(r"E:\New"));
-        assert!(!unfiled(read_filed(&filed).as_deref(), r"e:/new/"), "auto-cleanup goes on (case and slashes aside)");
+        assert_eq!(read_filed(&filed).unwrap().as_deref(), Some(r"E:\New"));
+        assert!(cleanup_stars(&book, &filed, r"e:/new/").is_ok(), "auto-cleanup goes on (case and slashes aside)");
         assert!(!unfiled(None, r"E:\New"), "none recorded yet");
-        assert_eq!(read_favorites(files[0]), [r"E:\New\a.mp4".to_string()].into());
+        assert_eq!(read_favorites(&favs).unwrap(), [r"E:\New\a.mp4".to_string()].into());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2975,10 +4320,10 @@ mod tests {
     #[test]
     fn cleanup_spares_a_star_written_another_way() {
         let now = SystemTime::now();
-        let clip = |name: &str| Clip { path: PathBuf::from(name), name: name.into(), bytes: 1 << 30, modified: now - std::time::Duration::from_secs(86_400), group: None, is_picture: false };
+        let clip = |name: &str| Clip { path: PathBuf::from(name), name: name.into(), bytes: 1 << 30, modified: now - std::time::Duration::from_secs(86_400), since: now - std::time::Duration::from_secs(86_400), group: None, is_picture: false };
         let clips = vec![clip(r"D:\Clips\fav.mp4"), clip(r"D:\Clips\other.mp4")];
         let favs = ["d:/CLIPS/FAV.mp4".to_string()].into();
-        let plan = cleanup_plan(&clips, &favs, Cleanup { max_bytes: Some(1), max_age: None }, now);
+        let plan = cleanup_plan(&clips, &favs, &Recycled::new(), Cleanup { max_bytes: Some(1), max_age: None }, now);
         assert_eq!(plan, [PathBuf::from(r"D:\Clips\other.mp4")]);
     }
 

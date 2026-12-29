@@ -214,7 +214,7 @@ mod tests {
         apply(&mut c, &h, &m);
         assert!(c.devices["out:default"].tracks[0], "nothing recorded: the default device");
         c.devices.clear();
-        c.devices.insert("out:{headset}".into(), DeviceSel { name: "Headset".into(), tracks: [true, false, false, false, false, false] });
+        c.devices.insert("out:{headset}".into(), DeviceSel { name: "Headset".into(), tracks: [true, false, false, false, false, false], ..Default::default() });
         c.devices.insert("out:default".into(), DeviceSel { name: "Default playback device".into(), ..Default::default() });
         apply(&mut c, &h, &m);
         assert!(!c.devices["out:default"].tracks.iter().any(|&t| t));

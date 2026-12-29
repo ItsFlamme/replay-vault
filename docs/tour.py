@@ -3,6 +3,7 @@ the left and a caption on the right, in the website's VHS look (VT323 headings, 
 scanlines, a REC counter that keeps running).
 
 Usage: py -I docs/tour.py <renders dir> <vt323.ttf> <atkinson.ttf> <out.gif>
+The renders dir also needs player-frame.png, a 16:9 frame of a clip: no video plays in the renders.
 """
 import random
 import sys
@@ -15,10 +16,10 @@ SHOTS, VT, BODY, OUT = sys.argv[1:5]
 SCENES = [
     ("clips.png", "Alt+F10", "Press a key, keep the play", "The last 3 minutes of your game are saved as a clip, sorted by game."),
     ("clips-scrub.png", "", "Scrub without opening", "Hover a clip to scrub through it, or play it in the built-in player."),
-    (["waveform.png", "trim-parts.png"], "", "Trim the boring part", "A waveform marks the loud moments. Keep one part or join several."),
+    ("player-trim.png", "", "Trim the boring part", "A waveform marks the loud moments. Keep one part or join several."),
     ("clips-export.png", "", "Sized to send", "A copy that fits Discord, 720p or 9:16 for Shorts, or a share link."),
     ("clips-tags.png", "", "Stars and tags", "Search, star and tag clips. Starred ones are never cleaned up."),
-    ("audio.png", "", "Game and mic apart", "Each sound on its own track, so you can drop your mic later."),
+    ("audio-custom.png", "", "Game and mic apart", "Each sound on its own track, so you can drop your mic later."),
     ("setup2.png", "", "Set up in a minute", "Quality is picked for your PC. Your own OBS is never touched."),
     ("keybinds.png", "", "Keys that stay yours", "Change any key. If NVIDIA or AMD already has one, it says which."),
 ]
@@ -115,15 +116,12 @@ def caption(img, keys, heading, line):
 
 
 def page_of(shot):
-    """A full page render, or strips (like the trim bar) stacked on the app's background."""
-    if isinstance(shot, str):
-        return Image.open(f"{SHOTS}/{shot}").convert("RGBA")
-    page = Image.new("RGBA", (1280, 800), (20, 20, 20, 255))
-    strips = [Image.open(f"{SHOTS}/{s}").convert("RGBA") for s in shot]
-    y = (800 - sum(s.height for s in strips) - 40 * (len(strips) - 1)) // 2
-    for s in strips:
-        page.alpha_composite(s, ((1280 - s.width) // 2, y))
-        y += s.height + 40
+    """A full page render, with a frame of a clip where the player is black."""
+    page = Image.open(f"{SHOTS}/{shot}").convert("RGBA")
+    if shot.startswith("player"):
+        black = page.convert("L").point(lambda v: 255 if v == 0 else 0)
+        x, y, right, bottom = black.getbbox()
+        page.paste(Image.open(f"{SHOTS}/player-frame.png").convert("RGBA").resize((right - x, bottom - y), Image.LANCZOS), (x, y))
     return page
 
 
@@ -168,7 +166,14 @@ for i, s in enumerate(stills):
         t += 1 / FPS
 
 # One shared palette keeps the file small and the colors steady between frames.
-pal = frames[0].quantize(255, method=Image.Quantize.MEDIANCUT)
+# Its colors come from every scene, and a band of each accent, too small in them to count.
+accents = [RED, LILAC, (181, 140, 255), (228, 166, 40)]
+scenes = Image.new("RGB", (W, H * len(stills) + 60 * len(accents)))
+for i in range(len(stills)):
+    scenes.paste(frames[i * len(frames) // len(stills)], (0, H * i))
+for i, color in enumerate(accents):
+    scenes.paste(color, (0, H * len(stills) + 60 * i, W, H * len(stills) + 60 * (i + 1)))
+pal = scenes.quantize(255, method=Image.Quantize.MEDIANCUT)
 gif = [f.quantize(palette=pal, dither=Image.Dither.NONE) for f in frames]
 gif[0].save(OUT, save_all=True, append_images=gif[1:], duration=1000 // FPS, loop=0, optimize=True)
 print(OUT, len(gif), "frames")

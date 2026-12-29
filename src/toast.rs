@@ -443,7 +443,7 @@ mod tests {
         (t.kind, t.title, t.detail) = (kind, title.into(), detail.into());
     }
 
-    /// Paints the popup for a real clip (from SCREENS_FOLDER, else the clips folder) into an
+    /// Paints the popup for a real clip (from SCREENS_FOLDER) into an
     /// off-screen bitmap (no window) and saves it as target\screens\toast.png to look at, and as
     /// the VCR's display as toast-vcr.png; the same with a game in front of the name
     /// (toast-game*.png); then, in both looks, a save on its way (toast-saving*.png) and a clip not
@@ -451,7 +451,7 @@ mod tests {
     #[test]
     #[ignore]
     fn toast_screen() {
-        let folder = std::env::var("SCREENS_FOLDER").unwrap_or_else(|_| crate::config::Config::load().folder);
+        let folder = std::env::var("SCREENS_FOLDER").expect("SCREENS_FOLDER");
         let clip = crate::clips::list(&folder, 5).into_iter().find(|c| !c.is_picture).expect("a clip");
         *THUMB.lock().unwrap() = Some(thumbnail(&clip.path).unwrap());
         set_text(Kind::Saved, "Clip saved", &clip.name);
@@ -500,16 +500,14 @@ mod tests {
         image::save_buffer(&out, &rgba, W as u32, H as u32, image::ColorType::Rgba8).unwrap();
     }
 
-    /// The real thing on a recent clip (only read): the right size, and not blank.
+    /// The popup's picture of a made-up clip: the right size, and not blank.
     #[test]
-    fn thumbnail_of_a_real_clip() {
-        let folder = crate::config::Config::load().folder;
-        let Some(clip) = crate::clips::list(&folder, 5).into_iter().find(|c| !c.is_picture) else { return };
-        let start = std::time::Instant::now();
-        let (px, _) = thumbnail(&clip.path).unwrap();
-        let took = start.elapsed();
+    fn thumbnail_of_a_clip() {
+        let clip = std::env::temp_dir().join("rv-toast-thumb.mp4");
+        crate::media::tests::synth_clip(&clip, 2, [60, 120, 200]);
+        let (px, _) = thumbnail(&clip).unwrap();
+        std::fs::remove_file(&clip).unwrap();
         assert_eq!(px.len(), THUMB_PX.0 * THUMB_PX.1 * 4);
         assert!(px.chunks(4).any(|p| p[..3] != [0, 0, 0]), "thumbnail is all black");
-        println!("thumbnail in {took:?}");
     }
 }

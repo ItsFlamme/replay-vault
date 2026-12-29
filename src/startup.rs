@@ -8,9 +8,10 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+// Tests have keys of their own, never this PC's startup list.
+const RUN_KEY: PCWSTR = if cfg!(test) { w!(r"Software\replay-vault-test\Run") } else { w!(r"Software\Microsoft\Windows\CurrentVersion\Run") };
 /// Where Task Manager's Startup apps keeps which entries are turned off.
-const APPROVED_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+const APPROVED_KEY: PCWSTR = if cfg!(test) { w!(r"Software\replay-vault-test\Approved") } else { w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run") };
 /// The entry's name before the rename, which pointed at obs-instant-replay.exe. This copy moves
 /// it (see `instance`).
 const OLD_RUN_VALUE: PCWSTR = w!("OBS Instant Replay");

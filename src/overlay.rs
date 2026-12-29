@@ -270,8 +270,8 @@ pub fn toggle() {
 }
 
 /// Where the window was (left, top, right, bottom, in screen pixels) and its monitor's scaling
-/// then, whether it was maximized, the page that was open and the version that last ran (to open
-/// What's new after an update), kept across starts in window.json. Not a setting: it's never part
+/// then, whether it was maximized, the page that was open, whether the sidebar was closed and the
+/// version that last ran (to open What's new after an update), kept across starts in window.json. Not a setting: it's never part
 /// of Save / Discard.
 #[derive(serde::Serialize, serde::Deserialize, Default, PartialEq, Debug)]
 #[serde(default)]
@@ -281,11 +281,12 @@ pub struct Placement {
     pub dpi: u32,
     pub maximized: bool,
     pub page: String,
+    pub side_closed: bool,
     pub version: String,
 }
 
 fn placement_file() -> std::path::PathBuf {
-    if cfg!(test) { std::env::temp_dir().join("replay-vault-window-test.json") } else { crate::config::dir().join("window.json") }
+    crate::config::dir().join("window.json")
 }
 
 pub fn load_placement() -> Placement {
@@ -293,8 +294,8 @@ pub fn load_placement() -> Placement {
 }
 
 /// Remembers where the window is now (unless it's minimized or hidden), whether it's maximized,
-/// `page` and this version, writing only when any of them changed.
-pub fn save_placement(page: &str) {
+/// `page`, whether the sidebar is closed and this version, writing only when any of them changed.
+pub fn save_placement(page: &str, side_closed: bool) {
     static LAST: std::sync::Mutex<Option<Placement>> = std::sync::Mutex::new(None);
     let Some(window) = hwnd() else { return };
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -306,7 +307,7 @@ pub fn save_placement(page: &str) {
         Some(r) => (Some(r), crate::toast::monitor_dpi(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) })),
         None => (before.rect, before.dpi),
     };
-    let now = Placement { rect, dpi, maximized, page: page.into(), version: env!("CARGO_PKG_VERSION").into() };
+    let now = Placement { rect, dpi, maximized, page: page.into(), side_closed, version: env!("CARGO_PKG_VERSION").into() };
     if before != now {
         let _ = std::fs::create_dir_all(crate::config::dir());
         let _ = std::fs::write(placement_file(), serde_json::to_string(&now).unwrap_or_default());
@@ -391,10 +392,10 @@ mod tests {
     fn placement_reads_back() {
         std::fs::write(placement_file(), "not json").unwrap();
         assert_eq!(load_placement(), Placement::default());
-        let p = Placement { rect: Some([100, 80, 1200, 780]), dpi: 144, maximized: true, page: "Clips".into(), version: "0.1.3".into() };
+        let p = Placement { rect: Some([100, 80, 1200, 780]), dpi: 144, maximized: true, page: "Clips".into(), side_closed: true, version: "0.1.3".into() };
         std::fs::write(placement_file(), serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(load_placement(), p);
-        // A file from 0.1.3 (no maximized, no version) still reads.
+        // A file from 0.1.3 (no maximized, no version, no sidebar) still reads, with the sidebar open.
         std::fs::write(placement_file(), r#"{"rect":[1,2,300,400],"page":"Video"}"#).unwrap();
         assert_eq!(load_placement(), Placement { rect: Some([1, 2, 300, 400]), page: "Video".into(), ..Default::default() });
         let _ = std::fs::remove_file(placement_file());

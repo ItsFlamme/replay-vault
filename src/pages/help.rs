@@ -54,30 +54,57 @@ impl App {
         let (ok, head, color, line) = if !self.connected {
             (false, "The recorder isn't running", pal().red, self.status.clone())
         } else if !self.buffer {
-            (false, "Instant replay is off", pal().amber, "Turn it on with the switch at the bottom left.".to_string())
+            (false, "Instant replay is off", pal().amber, (if grouped() { "Turn it on with the switch at the top right." } else { "Turn it on with the switch at the bottom left." }).to_string())
         } else if !healthy {
             (false, "Recording, but the last check found a problem", pal().amber, "Make a support zip and send it to us on Discord or GitHub (links on the Feedback page).".to_string())
         } else {
             (true, "Recording fine", accent_light(), format!("Press {} to save the last {}.", self.saved.hotkey, mmss(self.saved.buffer_secs)))
         };
+        if grouped() {
+            group(ui, "Status", |ui| {
+                block(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.restart_button(ui);
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                status(ui, ok, strong(head, 16.0), color, 16.0);
+                                ui.label(RichText::new(line).color(pal().muted));
+                            });
+                        });
+                    });
+                });
+                block(ui, |ui| ui.horizontal_wrapped(|ui| self.help_buttons(ui)));
+            });
+            self.help_details(ui);
+            return;
+        }
         card(ui, "Status", |ui| {
             status(ui, ok, RichText::new(head).strong().size(16.0), color, 16.0);
             ui.label(RichText::new(line).color(pal().muted));
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if primary(ui, true, RichText::new("Copy status"), egui::Vec2::ZERO).on_hover_text("Copies how recording is going, the app version and this PC's graphics card, to paste when asking for help").clicked() {
-                    ui.ctx().copy_text(self.status_text());
-                    self.status = "Status copied.".into();
-                }
-                if cap(ui, true, egui::Button::new("Make support zip")).on_hover_text("Logs, settings (no passwords or keys) and a PC summary in one zip on your Desktop, to send when asking for help").clicked() {
-                    self.support_zip();
-                }
-                if cap(ui, true, egui::Button::new("Restart recorder").min_size(egui::vec2(0.0, H_BIG))).on_hover_text(format!("Starts the hidden recorder again. What it kept so far (the last {}) is lost.", mmss(self.saved.buffer_secs))).clicked() {
-                    self.apply();
-                }
+                self.help_buttons(ui);
+                self.restart_button(ui);
             });
         });
         self.help_details(ui);
+    }
+
+    fn restart_button(&mut self, ui: &mut egui::Ui) {
+        if cap(ui, true, egui::Button::new("Restart recorder").min_size(egui::vec2(0.0, H_BIG))).on_hover_text(format!("Starts the hidden recorder again. What it kept so far (the last {}) is lost.", mmss(self.saved.buffer_secs))).clicked() {
+            self.apply();
+        }
+    }
+
+    /// Copy status and the support zip.
+    fn help_buttons(&mut self, ui: &mut egui::Ui) {
+        if primary(ui, true, RichText::new("Copy status"), egui::Vec2::ZERO).on_hover_text("Copies how recording is going, the app version and this PC's graphics card, to paste when asking for help").clicked() {
+            ui.ctx().copy_text(self.status_text());
+            self.status = "Status copied.".into();
+        }
+        if cap(ui, true, egui::Button::new("Make support zip")).on_hover_text("Logs, settings (no passwords or keys) and a PC summary in one zip on your Desktop, to send when asking for help").clicked() {
+            self.support_zip();
+        }
     }
 
     /// The newest health report line in the log, if there is one.
@@ -109,7 +136,7 @@ impl App {
         let perf = self.perf.get_or_insert_with(perf::Sampler::new);
         perf.tick(recorder::pid());
         let (rec, app) = (perf.recorder, perf.app);
-        card(ui, "Performance", |ui| {
+        group(ui, "Performance", |ui| block(ui, |ui| {
             let cell = |ui: &mut egui::Ui, v: Option<String>| {
                 ui.label(RichText::new(v.unwrap_or("-".into())).color(pal().text));
             };
@@ -141,10 +168,10 @@ impl App {
                 ui.add_space(2.0);
                 ui.label(RichText::new("The recorder isn't running.").small().color(pal().muted));
             }
-        });
+        }));
 
         let report = self.health_report();
-        card(ui, "Last health report", |ui| match report {
+        group(ui, "Last health report", |ui| block(ui, |ui| match report {
             Some(line) => {
                 let ok = line.ends_with("Health: OK");
                 status(ui, ok, RichText::new(if ok { "Healthy" } else { "Needs a look" }).strong(), if ok { accent_light() } else { pal().amber }, 14.0);
@@ -153,9 +180,9 @@ impl App {
             None => {
                 ui.label(RichText::new("No report yet. One is written when replay turns off, when the app closes, and every hour.").small().color(pal().muted));
             }
-        });
+        }));
 
-        card(ui, "Log", |ui| {
+        group(ui, "Log", |ui| block(ui, |ui| {
             ui.horizontal(|ui| {
                 if button(ui, "Open in Notepad").on_hover_text("Opens the whole log in Notepad").clicked() {
                     open_in_notepad(&log::path());
@@ -186,7 +213,7 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(line).monospace().size(11.0).color(color)).wrap());
                     }
                 });
-        });
+        }));
     }
 
     /// A message to the developer, with a PC summary and the end of the log if left ticked.
@@ -194,20 +221,20 @@ impl App {
         use feedback::{Kind, State};
         self.feedback.poll();
         let mut send = false;
-        card(ui, "Send feedback", |ui| {
+        group(ui, "Send feedback", |ui| block(ui, |ui| {
             let f = &mut self.feedback;
-            ui.horizontal(|ui| {
+            choices(ui, |ui| {
                 chip(ui, &mut f.kind, Kind::Bug, "Bug").on_hover_text("Something doesn't work right");
                 chip(ui, &mut f.kind, Kind::Idea, "Idea").on_hover_text("Something you'd like it to do");
                 chip(ui, &mut f.kind, Kind::Other, "Other").on_hover_text("Anything else");
             });
             ui.add_space(6.0);
-            ui.add(egui::TextEdit::multiline(&mut f.message).hint_text("What happened, or what would you like?").char_limit(feedback::MAX_MESSAGE).desired_rows(4).desired_width(f32::INFINITY))
+            said(ui.add(egui::TextEdit::multiline(&mut f.message).hint_text("What happened, or what would you like?").char_limit(feedback::MAX_MESSAGE).desired_rows(4).desired_width(f32::INFINITY)), "Your message")
                 .on_hover_text("Your message (needed to send)");
             ui.label(RichText::new(format!("{} / {}", f.message.chars().count(), feedback::MAX_MESSAGE)).small().color(pal().muted));
-            ui.add(egui::TextEdit::singleline(&mut f.contact).hint_text("Discord name or email, if you want a reply").char_limit(feedback::MAX_CONTACT).desired_width(f32::INFINITY))
+            said(ui.add(egui::TextEdit::singleline(&mut f.contact).hint_text("Discord name or email, if you want a reply").char_limit(feedback::MAX_CONTACT).desired_width(f32::INFINITY)), "How to reach you")
                 .on_hover_text("Optional. Only used to answer you.");
-            ui.checkbox(&mut f.include, "Include PC summary and recent log lines").on_hover_text(format!(
+            tick(ui, &mut f.include, "Include PC summary and recent log lines").on_hover_text(format!(
                 "Always sent: your message, Bug / Idea / Other, your contact if you gave one, and the app version.\nTicked, also: the Windows version, GPU name and memory, RAM, and the last {} lines of the app log (at most {} characters) with your user folder, user name, email addresses, link query strings and keys taken out.",
                 feedback::LOG_LINES,
                 feedback::MAX_LOG
@@ -249,7 +276,7 @@ impl App {
                 }
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
             }
-        });
+        }));
         if !send {
             return;
         }

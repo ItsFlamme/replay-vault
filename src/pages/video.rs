@@ -9,20 +9,28 @@ use crate::*;
 pub(crate) fn monitor_combo(ui: &mut egui::Ui, cfg: &mut Config, monitors: &[display::Monitor], name: &str, mon: &display::Monitor) {
     let follow = cfg.follows_mouse();
     let text = if follow { "Follow the mouse".to_string() } else { mon.label() };
-    egui::ComboBox::from_id_salt(egui::Id::NULL.with(name)).selected_text(text).width(ui.available_width().min(420.0)).show_ui(ui, |ui| {
+    dropdown(ui, egui::Id::NULL.with(name), "Screen", text, 420.0, |ui| {
         for m in monitors {
             if ui.selectable_label(!follow && m.id == mon.id, m.label()).clicked() {
                 (cfg.monitor_id, cfg.follow_mouse) = (m.id.clone(), false);
             }
         }
     })
-    .response
     .on_hover_text("Which screen is recorded");
 }
 
 /// What a video plan makes, in one line: "1440p at 60 fps, about 40 Mbps, up to 1.5 GB of memory".
 pub(crate) fn plan_text(p: &recorder::Plan) -> String {
     format!("{}p at {} fps, about {} Mbps, up to {:.1} GB of memory", p.out_h, p.fps, p.kbps / 1000, p.mb as f64 / 1024.0)
+}
+
+/// A choice in a list with what it does under its name.
+fn two_lines(name: &str, about: &str, picked: bool) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let line = |size: f32, color: Color32| egui::TextFormat::simple(egui::FontId::proportional(size), color);
+    job.append(name, 0.0, line(14.0, if picked { picked_row().1 } else { pal().text }));
+    job.append(&format!("\n{about}"), 0.0, line(12.0, pal().muted));
+    job
 }
 
 /// The encoder effort choices, with what each one does.
@@ -40,16 +48,56 @@ impl App {
         let mut pick = current;
         let mut custom = false;
         let mut recommend = false;
-        card(ui, "This PC", |ui| {
-            ui.label(RichText::new(self.hw.summary()).strong());
+        const EACH: &str = "Each choice is scaled to what this PC handles well. Higher looks better but makes bigger files and uses more of the PC.";
+        const RECOMMEND: &str = "Sets resolution, frame rate, quality and clip length to suit this PC";
+        group(ui, if self.wizard.is_some() { said_above("This PC") } else { "This PC" }, |ui| {
+            if grouped() {
+                recommend = row(ui, RichText::new(self.hw.summary()).family(Face::Strong.family()), |ui| button(ui, "Use recommended settings").on_hover_text(RECOMMEND).clicked());
+                if let Some(s) = &self.recommended {
+                    block(ui, |ui| status(ui, true, RichText::new(s).small(), accent_light(), 12.0));
+                }
+            } else {
+                ui.label(RichText::new(self.hw.summary()).strong());
+            }
             // Only NVIDIA has been tried so far: say so, and never claim the others work.
             if self.hw.gpu != recorder::Gpu::Nvidia {
-                ui.horizontal_wrapped(|ui| {
+                block(ui, |ui| ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Untested on this graphics card. It should work, but nobody has checked yet. Tell us how it goes:").color(pal().amber));
                     if ui.link("Send feedback").on_hover_text("Opens the Feedback page").clicked() {
                         self.tab = Tab::Feedback;
                     }
+                }));
+            }
+            if grouped() {
+                let names = profile::PRESETS.map(|name| if name == profile::PRESETS[profile::PRESETS.len() - 1] { format!("{name} (recommended)") } else { name.to_string() });
+                let makes = |i: usize| {
+                    let mut c = self.cfg.clone();
+                    profile::set_preset(&mut c, &self.hw, mon, i);
+                    plan_text(&recorder::plan(&c, mon))
+                };
+                row(ui, "Quality", |ui| {
+                    let id = ui.scope_id().with("quality");
+                    dropdown(ui, id, "Quality", current.map_or("Custom", |i| names[i].as_str()), 360.0, |ui| {
+                        for (i, name) in names.iter().enumerate() {
+                            ui.selectable_value(&mut pick, Some(i), two_lines(name, &makes(i), current == Some(i))).on_hover_text(EACH);
+                        }
+                        // Setup has no More options: Custom shows there only for settings already set by hand.
+                        if self.wizard.is_none() || current.is_none() {
+                            let (does, about) = if self.wizard.is_some() {
+                                (plan_text(&recorder::plan(&self.cfg, mon)), "The resolution, frame rate and bitrate you set")
+                            } else {
+                                ("Set your own under More options".into(), "Your own resolution, frame rate and bitrate, under More options")
+                            };
+                            custom = ui.selectable_value(&mut pick, None, two_lines("Custom", &does, current.is_none())).on_hover_text(about).clicked();
+                        }
+                    })
+                    .on_hover_text(EACH);
                 });
+                note(ui, RichText::new(plan_text(&recorder::plan(&self.cfg, mon))).small().color(pal().muted));
+                if self.monitors.len() > 1 {
+                    row(ui, "Screen", |ui| monitor_combo(ui, &mut self.cfg, &self.monitors, "monitor", mon));
+                }
+                return;
             }
             ui.add_space(8.0);
             ui.label(RichText::new("Quality").strong());
@@ -59,7 +107,7 @@ impl App {
                     let mut c = self.cfg.clone();
                     profile::set_preset(&mut c, &self.hw, mon, i);
                     let text = if i + 1 == profile::PRESETS.len() { format!("{name} (recommended)") } else { name.to_string() };
-                    chip(ui, &mut pick, Some(i), text).on_hover_text("Each choice is scaled to what this PC handles well. Higher looks better but makes bigger files and uses more of the PC.");
+                    chip(ui, &mut pick, Some(i), text).on_hover_text(EACH);
                     ui.label(RichText::new(plan_text(&recorder::plan(&c, mon))).color(pal().muted));
                     ui.end_row();
                 }
@@ -73,7 +121,7 @@ impl App {
             });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                recommend = button(ui, "Use recommended settings").on_hover_text("Sets resolution, frame rate, quality and clip length to suit this PC").clicked();
+                recommend = button(ui, "Use recommended settings").on_hover_text(RECOMMEND).clicked();
                 if let Some(s) = &self.recommended {
                     status(ui, true, RichText::new(s).small(), accent_light(), 12.0);
                 }
@@ -102,8 +150,10 @@ impl App {
         let names = ["Best quality", "Balanced", "Max FPS"];
         let Some((n, effort)) = self.encoder_hint else { return };
         let Some(lighter) = recorder::lighter_effort(effort).filter(|_| self.cfg.encoder_effort == effort) else { return };
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
+        if !grouped() {
+            ui.add_space(4.0);
+        }
+        block(ui, |ui| ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("OBS skipped {n} frames while encoding. Try Encoder effort: {}.", names[lighter as usize])).color(pal().amber));
             if button(ui, format!("Use {}", names[lighter as usize])).on_hover_text("Switches to the lighter setting. Takes effect after Save.").clicked() {
                 self.cfg.encoder_effort = lighter;
@@ -111,13 +161,28 @@ impl App {
             if bare_icon(ui, true, icon::CANCEL, "Dismiss") {
                 self.encoder_hint = None;
             }
-        });
+        }));
+    }
+
+    /// The note after a clip came out black: the likely reason and what to try.
+    pub(crate) fn black_note(&mut self, ui: &mut egui::Ui) {
+        let Some(why) = self.black_clip.clone() else { return };
+        block(ui, |ui| ui.horizontal_top(|ui| {
+            // The text wraps beside the button.
+            let width = (ui.available_width() - 40.0).max(0.0);
+            ui.allocate_ui(egui::vec2(width, 0.0), |ui| ui.add(egui::Label::new(RichText::new(why).color(pal().amber)).wrap()));
+            if bare_icon(ui, true, icon::CANCEL, "Dismiss") {
+                self.black_clip = None;
+                blank::tell_again();
+            }
+        }));
+        ui.add_space(12.0);
     }
 
     /// A line when the recorded monitor (following the mouse: any monitor) has HDR on.
     pub(crate) fn hdr_note(&self, ui: &mut egui::Ui, mon: &display::Monitor) {
         if self.monitors.iter().any(|m| m.hdr.is_some() && (self.cfg.follows_mouse() || m.id == mon.id)) {
-            ui.label(RichText::new("HDR monitor: clips are converted to normal colors.").small().color(pal().muted));
+            note(ui, RichText::new("HDR monitor: clips are converted to normal colors.").small().color(pal().muted));
         }
     }
 
@@ -127,6 +192,7 @@ impl App {
             ui.label(RichText::new("No monitor found.").color(pal().muted));
             return;
         };
+        self.black_note(ui);
         self.this_pc_card(ui, &mon);
         self.more_options(ui, Tab::Video, |this, ui| this.video_more(ui, &mon));
     }
@@ -134,15 +200,15 @@ impl App {
     /// The Video page's More options: capture, encoding, size and frame rate, what that makes,
     /// and importing from your own OBS.
     pub(crate) fn video_more(&mut self, ui: &mut egui::Ui, mon: &display::Monitor) {
-        card(ui, "Capture", |ui| {
+        group(ui, "Capture", |ui| {
             row(ui, "Mode", |ui| {
-                ui.horizontal_wrapped(|ui| {
+                choices(ui, |ui| {
                     chip(ui, &mut self.cfg.capture, "desktop".to_string(), "Desktop").on_hover_text("Records the whole monitor. Never touches the game, so it's safe with any anti-cheat. Popups and notifications on that monitor show up in clips.");
                     chip(ui, &mut self.cfg.capture, "game".to_string(), "Game capture").on_hover_text("Records just the game window. Some anti-cheats block it.");
                 });
             });
             row(ui, "Resolution", |ui| {
-                ui.horizontal_wrapped(|ui| {
+                choices(ui, |ui| {
                     chip(ui, &mut self.cfg.out_height, 0, format!("Native {}p", mon.height)).on_hover_text("Same size as your screen");
                     for h in [1440, 1080, 900, 720].into_iter().filter(|&h| h < mon.height) {
                         chip(ui, &mut self.cfg.out_height, h, format!("{h}p")).on_hover_text("Smaller video: smaller files, a little less sharp");
@@ -150,7 +216,7 @@ impl App {
                 });
             });
             row(ui, "Frame rate", |ui| {
-                ui.horizontal_wrapped(|ui| {
+                choices(ui, |ui| {
                     for f in [30, 60, 120, 144, 240] {
                         chip(ui, &mut self.cfg.fps, f, f.to_string()).on_hover_text("Frames per second: higher is smoother, files get bigger");
                     }
@@ -158,33 +224,33 @@ impl App {
                 });
             });
             if self.cfg.capture == "game" {
-                ui.colored_label(pal().amber, "Game capture hooks into the game. Anti-cheats like Vanguard (Valorant), FACEIT or ESEA may block it or flag it. Use Desktop for those games.");
+                note(ui, RichText::new("Game capture hooks into the game. Anti-cheats like Vanguard (Valorant), FACEIT or ESEA may block it or flag it. Use Desktop for those games.").color(pal().amber));
             } else {
-                ui.label(RichText::new("Popups and notifications on that monitor show up in clips.").small().color(pal().muted));
+                note(ui, RichText::new("Popups and notifications on that monitor show up in clips.").small().color(pal().muted));
                 if self.monitors.len() > 1 {
-                    ui.checkbox(&mut self.cfg.follow_mouse, "Follow the mouse")
+                    setting(ui, &mut self.cfg.follow_mouse, "Follow the mouse")
                         .on_hover_text("Records whichever monitor your mouse is on, switching about 2 seconds after it moves over. Clips keep one size; a monitor with another resolution is scaled to fit.");
                 }
             }
             self.hdr_note(ui, mon);
         });
-        card(ui, "Encoding", |ui| {
+        group(ui, "Encoding", |ui| {
             row(ui, "Bitrate", |ui| {
-                ui.horizontal_wrapped(|ui| {
+                choices(ui, |ui| {
                     for (i, q) in ["Highest", "High", "Medium", "Low"].into_iter().enumerate() {
                         chip(ui, &mut self.cfg.quality, i as u8, q).on_hover_text("Higher looks better and makes bigger files");
                     }
                 });
             });
             row(ui, "Encoder", |ui| {
-                ui.horizontal_wrapped(|ui| {
+                choices(ui, |ui| {
                     for (v, name) in [("h264", "H.264"), ("hevc", "HEVC"), ("av1", "AV1")] {
                         chip(ui, &mut self.cfg.codec, v.to_string(), name).on_hover_text("The video format. H.264 plays everywhere; HEVC and AV1 make smaller files. AV1 needs a recent GPU (RTX 40, RX 7000, Intel Arc or newer).");
                     }
                 });
             });
             row(ui, "Encoder effort", |ui| {
-                ui.horizontal_wrapped(|ui| {
+                choices(ui, |ui| {
                     for (i, (name, about)) in EFFORTS.into_iter().enumerate() {
                         chip(ui, &mut self.cfg.encoder_effort, i as u8, name).on_hover_text(about);
                     }
@@ -192,11 +258,11 @@ impl App {
             });
             self.encoder_hint(ui);
             if recorder::gpu() == recorder::Gpu::None {
-                ui.label(RichText::new("No NVIDIA, AMD or Intel video encoder found, so clips are H.264 encoded on the CPU. That can cost some FPS in games.").small().color(pal().amber));
+                note(ui, RichText::new("No NVIDIA, AMD or Intel video encoder found, so clips are H.264 encoded on the CPU. That can cost some FPS in games.").small().color(pal().amber));
             }
         });
         let p = recorder::plan(&self.cfg, mon);
-        card(ui, "Result", |ui| {
+        group(ui, "Result", |ui| {
             for (k, v) in [
                 ("Clip", format!("{}x{} at {} fps", p.out_w, p.out_h, p.fps)),
                 ("Encoder", recorder::gpu().label().to_string()),
@@ -208,7 +274,7 @@ impl App {
             }
             if let Some(secs) = p.fits_secs {
                 let want = self.cfg.buffer_secs;
-                ui.label(RichText::new(format!(
+                note(ui, RichText::new(format!(
                     "A {}:{:02} replay at this quality needs more than a quarter of this PC's {} GB of RAM, so the replay keeps the last {}:{:02}. Lower the quality or the replay length to keep all of it.",
                     want / 60, want % 60, (profile::ram_mb() + 512) / 1024, secs / 60, secs % 60,
                 )).color(pal().amber));

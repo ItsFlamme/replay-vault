@@ -1,9 +1,10 @@
 //! The small pieces every page is built from: cards, buttons, chips, icons and labels.
 
+use crate::ui::strokes;
 use crate::*;
 
-/// A folder box with a Browse button.
-pub(crate) fn folder_field(ui: &mut egui::Ui, value: &mut String, hint: &str) {
+/// A folder box with a Browse button, called `name` to screen readers.
+pub(crate) fn folder_field(ui: &mut egui::Ui, value: &mut String, name: &str, hint: &str) {
     ui.horizontal(|ui| {
         if button(ui, "Browse").on_hover_text("Pick a folder").clicked()
             && let Some(dir) = overlay::file_dialog().set_directory(&*value).pick_folder() {
@@ -11,7 +12,7 @@ pub(crate) fn folder_field(ui: &mut egui::Ui, value: &mut String, hint: &str) {
         }
         // A long path is cut at the box's edge; the whole of it shows on hover.
         let about = if value.is_empty() { "The folder; type or paste a path, or use Browse".to_string() } else { format!("{value}\nType or paste a path, or use Browse") };
-        ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY)).on_hover_text(about);
+        said(ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY)), name).on_hover_text(about);
     });
 }
 
@@ -91,12 +92,89 @@ pub(crate) fn icon_button(glyph: char, text: &str) -> egui::Button<'static> {
     egui::Button::new(job)
 }
 
+/// A button with no frame until it's pointed at: semibold text with a thin-line icon before it.
+pub(crate) fn line_button(glyph: Option<strokes::Glyph>, text: &str) -> egui::Button<'static> {
+    let text = strong(text, 14.0).color(pal().text);
+    let button = match glyph {
+        Some(glyph) => egui::Button::new((egui::Atom::paint(egui::vec2(18.0, 18.0), move |ui, a| strokes::paint(ui.painter(), a.rect.center(), 18.0, glyph, pal().text)), text)),
+        None => egui::Button::new(text),
+    };
+    button.stroke(egui::Stroke::NONE).frame_when_inactive(false).min_size(egui::vec2(0.0, 32.0))
+}
+
+/// Just a thin-line icon in a box `side` big, with a frame while it's pointed at. Add it inside
+/// `no_padding`, and say what it is with `named`.
+pub(crate) fn line_icon(glyph: strokes::Glyph, side: egui::Vec2, color: Color32) -> egui::Button<'static> {
+    let paint = egui::Atom::paint(side, move |ui, a| strokes::paint(ui.painter(), a.rect.center(), 18.0, glyph, color));
+    egui::Button::new(paint).stroke(egui::Stroke::NONE).frame_when_inactive(false).min_size(side)
+}
+
+/// What `add` adds, with no room inside its buttons' edges.
+pub(crate) fn no_padding<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::Vec2::ZERO;
+        ui.spacing_mut().interact_size = egui::Vec2::ZERO;
+        add(ui)
+    })
+    .inner
+}
+
+/// Calls a button `name` to screen readers (and tests), whatever is painted on it.
+pub(crate) fn named(r: egui::Response, name: &str) -> egui::Response {
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), name));
+    r
+}
+
+/// Calls a text box, number, slider or dropdown `name` to screen readers, with what's in it as its value.
+pub(crate) fn said(r: egui::Response, name: &str) -> egui::Response {
+    r.ctx.accesskit_node_builder(r.id, |node| node.set_label(name));
+    r
+}
+
+/// The spacing in the default look's menus, and its picked row, as in the sidebar.
+pub(crate) fn menu_look(ui: &mut egui::Ui) {
+    ui.set_min_width(170.0);
+    ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let (wash, on_wash) = picked_row();
+    ui.visuals_mut().selection.bg_fill = wash;
+    ui.visuals_mut().selection.stroke.color = on_wash;
+}
+
+/// A slider across `width` with a round knob in the accent on a thin grey rail.
+pub(crate) fn line_slider(ui: &mut egui::Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, width: f32) -> egui::Response {
+    const KNOB: f32 = 7.5;
+    let (from, to) = (*range.start(), *range.end());
+    let r = ui
+        .scope(|ui| {
+            ui.spacing_mut().slider_width = width;
+            ui.spacing_mut().interact_size.y = KNOB * 2.5;
+            ui.spacing_mut().slider_rail_height = 4.0;
+            let v = ui.visuals_mut();
+            v.slider_trailing_fill = false;
+            // Its own handle is the rail's color; the knob goes over it.
+            for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+                (w.bg_fill, w.fg_stroke, w.expansion) = (pal().outline, egui::Stroke::NONE, 0.0);
+            }
+            ui.add(egui::Slider::new(value, range).show_value(false))
+        })
+        .inner;
+    let at = ((*value - from) / (to - from)).clamp(0.0, 1.0) as f32;
+    let reach = r.rect.height() / 2.5;
+    let knob = egui::pos2(egui::lerp(r.rect.left() + reach..=r.rect.right() - reach, at), r.rect.center().y);
+    ui.painter().circle_filled(knob, KNOB + 2.0, pal().card);
+    ui.painter().circle_filled(knob, if r.hovered() || r.dragged() { KNOB + 1.0 } else { KNOB }, accent_light());
+    r
+}
+
 /// A status line: a check or warning icon, then the text, both in `color`.
 pub(crate) fn status(ui: &mut egui::Ui, ok: bool, text: RichText, color: Color32, size: f32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(icon(if ok { icon::CHECK } else { icon::WARNING }, size).color(color));
-        ui.label(text.color(color));
+        let text = text.color(color);
+        // Cards keep it on one line.
+        if grouped() { ui.add(egui::Label::new(text).wrap()) } else { ui.label(text) };
     });
 }
 
@@ -145,8 +223,21 @@ pub(crate) fn retro_title(ui: &mut egui::Ui, text: &str, size: f32) {
     p.galley(rect.min, galley, pal().text);
 }
 
-/// The site's logo: a purple rounded square with a play triangle, then the name.
+/// The logo, then the app's name: the site's purple rounded square with a play triangle, or the
+/// app's own picture.
 pub(crate) fn brand(ui: &mut egui::Ui) {
+    if look().logo == Logo::Picture {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+            egui::Image::new(&logo_picture(ui.ctx())).paint_at(ui, rect);
+            ui.label(RichText::new("Replay Vault").family(Face::Bold.family()).size(17.0).color(pal().text));
+            if let Some(branch) = dev_branch() {
+                ui.label(RichText::new("DEV").small().strong().color(pal().amber)).on_hover_text(branch);
+            }
+        });
+        return;
+    }
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
         if effects() {
@@ -159,11 +250,48 @@ pub(crate) fn brand(ui: &mut egui::Ui) {
         ui.add_space(2.0);
         ui.vertical(|ui| {
             ui.label(strong("Replay Vault", 17.0).color(pal().text));
-            if crate::DEV_BUILD {
-                ui.label(RichText::new("DEV BUILD").small().strong().color(pal().amber)).on_hover_text(format!("Built from the {} branch", option_env!("RV_DEV_BUILD").unwrap_or("")));
+            if let Some(branch) = dev_branch() {
+                ui.label(RichText::new("DEV BUILD").small().strong().color(pal().amber)).on_hover_text(branch);
             }
         });
     });
+}
+
+/// Which branch this was built from, in a dev build.
+fn dev_branch() -> Option<String> {
+    crate::DEV_BUILD.then(|| format!("Built from the {} branch", option_env!("RV_DEV_BUILD").unwrap_or("")))
+}
+
+/// The app's picture for beside its name, made once.
+fn logo_picture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::NULL.with("logo picture");
+    ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let png = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/replay-vault-256.png")).unwrap_or_default();
+        let image = egui::ColorImage::from_rgba_unmultiplied([png.width as usize, png.height as usize], &png.rgba);
+        let tex = ctx.load_texture("logo", shrink(&image, 4), egui::TextureOptions::LINEAR);
+        ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+        tex
+    })
+}
+
+/// `image` made `by` times smaller, each pixel the average of the ones it stands for: a big picture
+/// drawn tiny straight from the graphics card skips most of its pixels and looks jagged.
+pub(crate) fn shrink(image: &egui::ColorImage, by: usize) -> egui::ColorImage {
+    let [w, h] = image.size.map(|n| n / by);
+    let pixels = (0..w * h)
+        .map(|i| {
+            let mut sum = [0usize; 4];
+            for y in 0..by {
+                for x in 0..by {
+                    let c = image.pixels[((i / w) * by + y) * image.size[0] + (i % w) * by + x].to_array();
+                    (0..4).for_each(|k| sum[k] += c[k] as usize);
+                }
+            }
+            let [r, g, b, a] = sum.map(|s| (s / (by * by)) as u8);
+            Color32::from_rgba_premultiplied(r, g, b, a)
+        })
+        .collect();
+    egui::ColorImage::new([w, h], pixels)
 }
 
 /// Keys drawn as keycaps ("Alt+F10" is [Alt] + [F10]), starting at `at`'s x and centered on its y.
@@ -240,12 +368,20 @@ pub(crate) fn primary(ui: &mut egui::Ui, enabled: bool, text: RichText, min: egu
     }
     let fill = match (enabled, r.hovered()) {
         (false, _) => pal().raised,
-        (true, _) if pressed => shade(accent(), 0.2),
+        // Flat: the accent's dark tone, unless its text wouldn't read on it (some custom colors).
+        (true, _) if pressed => match accent_of().2 {
+            dim if look().button == Button::Flat && contrast(on_accent(), dim) >= 4.5 => dim,
+            _ => shade(accent(), 0.2),
+        },
         (true, true) => shade(accent(), 0.12),
         (true, false) => accent(),
     };
     // Disabled, a soft edge keeps the slab from vanishing into a light page.
-    let edge = if enabled { egui::Stroke::NONE } else { egui::Stroke::new(1.0, pal().border) };
+    let edge = match look().button {
+        _ if !enabled => egui::Stroke::new(1.0, pal().border),
+        Button::Flat if accent_edge() != accent() => egui::Stroke::new(1.0, accent_edge()),
+        _ => egui::Stroke::NONE,
+    };
     shapes.push(egui::epaint::RectShape::new(r.rect, radius, fill, edge, egui::StrokeKind::Inside).into());
     ui.painter().set(under, egui::Shape::Vec(shapes));
     r
@@ -253,10 +389,10 @@ pub(crate) fn primary(ui: &mut egui::Ui, enabled: bool, text: RichText, min: egu
 
 /// Adds `button`. In Minimalist it's a flat raised surface with a hairline, not the theme's
 /// stronger control outline (that one is for text boxes and checkboxes). Chunky: a remote-control
-/// key on a dark lip. Frameless buttons (in menus) stay flat.
+/// key on a dark lip. Buttons in menus stay flat: there the theme gives them no outline to replace.
 pub(crate) fn cap(ui: &mut egui::Ui, enabled: bool, button: egui::Button) -> egui::Response {
     match look().button {
-        Button::Flat if ui.visuals().button_frame => ui.add_enabled(enabled, button.stroke(egui::Stroke::new(1.0, pal().border))),
+        Button::Flat if ui.visuals().button_frame && !ui.visuals().widgets.inactive.bg_stroke.is_empty() => ui.add_enabled(enabled, button.stroke(egui::Stroke::new(1.0, pal().border))),
         Button::Chunky { lip, radius } if ui.visuals().button_frame => on_lip(ui, lip, radius, pal().lip, |ui| ui.add_enabled(enabled, button.corner_radius(radius))),
         _ => ui.add_enabled(enabled, button),
     }
@@ -333,7 +469,8 @@ fn card_tape(ctx: &egui::Context) -> Color32 {
 /// A dialog's title: bold text, or a tape label across the top of the dialog.
 pub(crate) fn dialog_title(ui: &mut egui::Ui, title: &str) {
     if look().labels == Labels::Plain {
-        ui.label(RichText::new(title).strong().size(16.0));
+        ui.label(heading(title, look().card_title).color(pal().text));
+        ui.add_space(4.0);
         return;
     }
     // Out to the dialog's edges, over its margin.
@@ -348,10 +485,11 @@ pub(crate) fn dialog_title(ui: &mut egui::Ui, title: &str) {
     ui.add_space(4.0);
 }
 
-/// A dialog in the look's frame (Minimalist keeps egui's own).
+/// A dialog in the look's frame.
 pub(crate) fn dialog(ctx: &egui::Context, id: &str) -> egui::Modal {
-    let m = egui::Modal::new(egui::Id::unique(id));
-    if look().labels == Labels::Plain { m } else { m.frame(egui::Frame::popup(&ctx.global_style()).corner_radius(look().card_radius)) }
+    let frame = egui::Frame::popup(&ctx.global_style()).corner_radius(look().card_radius);
+    // A tape label across the top reaches over the usual margin; without one, room for the corners.
+    egui::Modal::new(egui::Id::unique(id)).frame(if look().labels == Labels::Plain { frame.inner_margin(20) } else { frame })
 }
 
 /// A plain button, flat with a hairline in Minimalist (see `cap`).
@@ -373,8 +511,12 @@ pub(crate) fn modal(ctx: &egui::Context, id: &str, width: f32, title: &str, conf
     let mut done = None;
     let r = dialog(ctx, id).show(ctx, |ui| {
         ui.set_max_width(width);
+        field_look(ui);
         dialog_title(ui, title);
         let (ok, enter) = body(ui);
+        if look().labels == Labels::Plain {
+            ui.add_space(8.0);
+        }
         ui.horizontal(|ui| {
             let text = RichText::new(confirm.label).strong();
             let r = if confirm.danger { cap(ui, ok, egui::Button::new(text.color(Color32::WHITE)).fill(RED)) } else { primary(ui, ok, text, egui::Vec2::ZERO) };
@@ -444,14 +586,23 @@ const ROW_LABEL: f32 = 170.0;
 const ROW_SLOT: f32 = 72.0;
 const ROW_GAP: f32 = 12.0;
 
+/// The slot at the right edge of a row in a group (see `group_row`), just wide enough for Clear.
+const SLOT: f32 = 58.0;
+
 /// A settings row with its slot left empty: `label`, then `control`.
 pub(crate) fn row<R>(ui: &mut egui::Ui, label: impl Into<egui::WidgetText>, control: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if grouped() {
+        return group_row(ui, label.into(), control, 0.0, |_| {});
+    }
     row_slot(ui, label, control, |_| {})
 }
 
 /// A settings row: `label`, then `control`, then `slot` at the right edge. A row is at least H
 /// tall, with the label and the slot centered beside the control however many lines it takes.
 pub(crate) fn row_slot<R>(ui: &mut egui::Ui, label: impl Into<egui::WidgetText>, control: impl FnOnce(&mut egui::Ui) -> R, slot: impl FnOnce(&mut egui::Ui)) -> R {
+    if grouped() {
+        return group_row(ui, label.into(), control, SLOT, slot);
+    }
     let gap = ui.spacing().item_spacing.x;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = ROW_GAP;
@@ -511,17 +662,20 @@ pub(crate) fn toggle_chip(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui:
 /// only changes on a click, so just looking at the page never changes a setting.
 pub(crate) fn allowed_checkbox(ui: &mut egui::Ui, allowed: bool, on: &mut bool, text: &str, why: &str) -> egui::Response {
     let mut shown = allowed && *on;
-    let r = ui.add_enabled(allowed, egui::Checkbox::new(&mut shown, text));
+    let r = setting_enabled(ui, allowed, &mut shown, text);
     if r.changed() {
         *on = shown;
     }
     if !allowed {
-        ui.label(RichText::new(why).small().color(pal().muted));
+        note(ui, RichText::new(why).small().color(pal().muted));
     }
     r
 }
 
 fn chip_look(ui: &mut egui::Ui, selected: bool, text: String) -> egui::Response {
+    if in_segments(ui) {
+        return segment(ui, selected, &text);
+    }
     chip_with(ui, selected, &text, |ink| key_label(&text).color(ink))
 }
 
@@ -539,7 +693,7 @@ pub(crate) fn chip_with<'a, A: egui::IntoAtoms<'a>>(ui: &mut egui::Ui, selected:
             on_lip(ui, lip, radius, edge, |ui| ui.add(b))
         }
         Chip::Ring => {
-            let (ink, stroke) = if selected { (accent_light(), egui::Stroke::new(1.5, accent())) } else { (pal().text, egui::Stroke::new(1.0, pal().border)) };
+            let (ink, stroke) = if selected { (accent_light(), egui::Stroke::new(1.5, accent_edge())) } else { (pal().text, egui::Stroke::new(1.0, pal().border)) };
             ui.add(egui::Button::new(atoms(ink)).fill(pal().raised).stroke(stroke).corner_radius(R_SMALL).min_size(egui::vec2(0.0, H)))
         }
     };
@@ -560,27 +714,61 @@ pub(crate) fn tag_pills(ui: &mut egui::Ui, tags: &[String]) {
 /// An on/off switch.
 pub(crate) fn toggle(on: &mut bool) -> impl egui::Widget + '_ {
     move |ui: &mut egui::Ui| {
-        let size = egui::vec2(40.0, 22.0);
-        let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let (rect, mut response) = ui.allocate_exact_size(look().switch.size, egui::Sense::click());
         if response.clicked() {
             *on = !*on;
             response.mark_changed();
         }
-        let t = ui.ctx().animate_bool_responsive(response.id, *on);
-        let fill = if ui.is_enabled() { pal().raised.lerp_to_gamma(accent(), t) } else { pal().card };
-        // Off, an outline shows the track and the knob is grey, so it reads on a light card too.
-        let edge = alpha(pal().outline, (255.0 * (1.0 - t)) as u8);
-        ui.painter().rect(rect, 11.0, fill, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
-        let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
-        let off = if pal().light { pal().muted } else { Color32::WHITE };
-        ui.painter().circle_filled(egui::pos2(x, rect.center().y), 8.0, off.lerp_to_gamma(on_accent(), t));
+        paint_switch(ui, rect, &response, *on);
         response
     }
+}
+
+/// The switch itself in `rect`, sliding over when `on` changes; `response` is what it belongs to.
+pub(crate) fn paint_switch(ui: &egui::Ui, rect: egui::Rect, response: &egui::Response, on: bool) {
+    let Switch { size, knob, filled } = look().switch;
+    let t = ui.ctx().animate_bool_responsive(response.id, on);
+    let r = size.y / 2.0;
+    let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
+    if filled {
+        let (fill, edge) = if ui.is_enabled() { (pal().outline.lerp_to_gamma(accent(), t), pal().outline.lerp_to_gamma(accent_edge(), t)) } else { (pal().raised, pal().border) };
+        ui.painter().rect(rect, r, fill, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        ui.painter().circle_filled(egui::pos2(x, rect.center().y), knob, if ui.is_enabled() { pal().bg.lerp_to_gamma(on_accent(), t) } else { pal().outline });
+        return;
+    }
+    let fill = if ui.is_enabled() { pal().raised.lerp_to_gamma(accent(), t) } else { pal().card };
+    // Off, an outline shows the track and the knob is grey, so it reads on a light card too.
+    let edge = alpha(pal().outline, (255.0 * (1.0 - t)) as u8);
+    ui.painter().rect(rect, r, fill, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    let off = if pal().light { pal().muted } else { Color32::WHITE };
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), knob, off.lerp_to_gamma(on_accent(), t));
 }
 
 /// For the pages' own tests: one page of a fresh app, drawn in a harness.
 #[cfg(test)]
 pub(crate) mod testing {
+    /// A temp folder that goes with the test it's for.
+    struct Own(std::path::PathBuf);
+
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The path of `name` in a temp folder of this test's own (each test has its thread), so what one
+    /// test saves never shows in another. Not made until something is written there.
+    pub(crate) fn own_file(name: &str) -> std::path::PathBuf {
+        thread_local!(static OWN: Own = Own(std::env::temp_dir().join(format!("instant-replay-own-{}", crate::config::random_hex()))));
+        OWN.with(|own| own.0.join(name))
+    }
+
+    /// The folder of real clips to test on, only read: RV_CLIPS_DIR. Tests that need one are
+    /// #[ignore]d; they never look for this PC's own.
+    pub(crate) fn real_clips() -> Option<String> {
+        std::env::var("RV_CLIPS_DIR").ok()
+    }
+
     use crate::*;
 
     /// A harness drawing `show` for an app with default settings, nothing running and nothing

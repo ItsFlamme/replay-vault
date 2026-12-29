@@ -54,6 +54,19 @@ fn reader(path: &Path, decode_video: bool) -> anyhow::Result<IMFSourceReader> {
     }
 }
 
+/// A reader whose decoder gives a frame as soon as it has it, instead of working on several ahead: a
+/// lot less work when only one is wanted.
+fn quick_reader(path: &Path) -> anyhow::Result<IMFSourceReader> {
+    init()?;
+    unsafe {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.ok_or_else(|| anyhow::anyhow!("no attributes"))?;
+        attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
+        Ok(MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)?)
+    }
+}
+
 fn seek(r: &IMFSourceReader, secs: f64) -> anyhow::Result<()> {
     let pos = PROPVARIANT::from((secs.max(0.0) * SEC) as i64);
     unsafe { r.SetCurrentPosition(&GUID::zeroed(), &pos)? };
@@ -196,27 +209,93 @@ fn decode_frame(path: &Path, at: f64, max_w: usize, exact: bool) -> anyhow::Resu
     }
 }
 
+/// Whether the video is black at every one of `spots` (seconds), looking at the keyframe at or before
+/// each and stopping at the first that isn't. An error when too few keyframes are there to say so.
+pub fn all_black(path: &Path, spots: &[f64]) -> anyhow::Result<bool> {
+    all_black_with(path, spots, &mut || {})
+}
+
+/// `all_black`, calling `looked` after each black frame, with the file open.
+pub(crate) fn all_black_with(path: &Path, spots: &[f64], looked: &mut dyn FnMut()) -> anyhow::Result<bool> {
+    let r = quick_reader(path)?;
+    let mut seen = std::collections::BTreeSet::new();
+    unsafe {
+        r.SetStreamSelection(ALL_STREAMS, false)?;
+        r.SetStreamSelection(FIRST_VIDEO, true)?;
+        // The picture's own size: the decoder pads it.
+        let size = r.GetNativeMediaType(FIRST_VIDEO, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        decode_to_nv12(&r, FIRST_VIDEO)?;
+        for &at in spots {
+            seek(&r, at)?;
+            let (ts, sample) = loop {
+                let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+                r.ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+                if let Some(s) = sample {
+                    break (ts, s);
+                }
+                anyhow::ensure!(flags & END_OF_STREAM == 0, "no video frame");
+            };
+            if !black_frame(&r, &sample, ((size >> 32) as usize, size as u32 as usize))? {
+                return Ok(false);
+            }
+            seen.insert(ts);
+            looked();
+        }
+    }
+    anyhow::ensure!(seen.len() >= 5, "it has too few keyframes to look at");
+    Ok(true)
+}
+
+/// Whether every pixel of the decoded NV12 frame in `s`, `w`x`h`, is black: brightness 16 and colour
+/// 128, give or take what an encoder makes of them (19 is about 1% of white). The darkest game shows
+/// more than that somewhere.
+unsafe fn black_frame(r: &IMFSourceReader, s: &IMFSample, (w, h): (usize, usize)) -> anyhow::Result<bool> {
+    unsafe {
+        let t = r.GetCurrentMediaType(FIRST_VIDEO)?;
+        let width = (t.GetUINT64(&MF_MT_FRAME_SIZE)? >> 32) as usize;
+        let stride = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(width, |s| (s as i32).unsigned_abs() as usize).max(1);
+        let buf = s.ConvertToContiguousBuffer()?;
+        let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+        buf.Lock(&mut ptr, None, Some(&mut len))?;
+        let data = std::slice::from_raw_parts(ptr, len as usize);
+        // Rows of brightness, then half as many of colour.
+        let rows = data.len() * 2 / 3 / stride;
+        let fits = w > 0 && h > 0 && w <= stride && h <= rows;
+        let black = fits && {
+            let (y, uv) = data.split_at(stride * rows);
+            y.chunks(stride).take(h).all(|row| row[..w].iter().all(|&v| v <= 19)) && uv.chunks(stride).take(h / 2).all(|row| row[..w.min(row.len())].iter().all(|v| (125..=131).contains(v)))
+        };
+        let _ = buf.Unlock();
+        anyhow::ensure!(fits, "the video frames are smaller than the clip says");
+        Ok(black)
+    }
+}
+
 /// Copies `start`..`end` seconds of `src` into a new file `dst`, the video and every audio track,
 /// without re-encoding. When they can't go into an MP4 as they are (a .mkv's Opus sound, say),
-/// it re-encodes instead, with track 1's sound, the way the clip plays.
-pub fn trim(src: &Path, dst: &Path, start: f64, end: f64) -> anyhow::Result<()> {
+/// it re-encodes instead, with track 1's sound, the way the clip plays. Once `stop` says so it gives
+/// up with an error, as do the others here that take one.
+pub fn trim(src: &Path, dst: &Path, start: f64, end: f64, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     anyhow::ensure!(end.min(duration(src)?) > start, "the end has to come after the start");
-    let Err(err) = copy_cut(src, dst, start, end) else { return Ok(()) };
+    let Err(err) = copy_cut(src, dst, start, end, stop) else { return Ok(()) };
     let _ = std::fs::remove_file(dst);
+    if stop() {
+        return Err(err);
+    }
     if !cfg!(test) {
         crate::log::write(&format!("Couldn't copy the cut as it is ({err:#}); re-encoding it."));
     }
-    reencode_cut(src, dst, start, end)
+    reencode_cut(src, dst, start, end, stop)
 }
 
 /// trim by re-encoding: the video at the clip's own size and frame rate, track 1's sound.
-fn reencode_cut(src: &Path, dst: &Path, start: f64, end: f64) -> anyhow::Result<()> {
+fn reencode_cut(src: &Path, dst: &Path, start: f64, end: f64, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     let p = probe(src)?;
-    gpu_else_cpu(dst, same_size(p.size, p.fps), &|| false, |e| remix(src, dst, start, end, &track1(p.tracks), Some(e), &|_| {}))
+    gpu_else_cpu(dst, same_size(p.size, p.fps), stop, |e| remix(src, dst, start, end, &track1(p.tracks), Some(e), &|_| {}, stop))
 }
 
 /// trim without re-encoding.
-fn copy_cut(src: &Path, dst: &Path, start: f64, end: f64) -> anyhow::Result<()> {
+fn copy_cut(src: &Path, dst: &Path, start: f64, end: f64, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     let r = reader(src, false)?;
     let end = end.min(length(&r)?);
     anyhow::ensure!(end > start, "the end has to come after the start");
@@ -275,6 +354,7 @@ fn copy_cut(src: &Path, dst: &Path, start: f64, end: f64) -> anyhow::Result<()> 
         let mut held: Vec<(usize, i64, IMFSample)> = Vec::new();
         let mut wrote = 0u32;
         while done.iter().any(|d| !d) {
+            anyhow::ensure!(!stop(), "stopped");
             let (mut idx, mut flags, mut ts, mut sample) = (0u32, 0u32, 0i64, None);
             r.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
             let s = idx as usize;
@@ -369,8 +449,8 @@ fn mp4_reader(path: &Path) -> bool {
 
 /// Like trim, but the audio tracks are decoded, each scaled by `gains[i]` (by audio track order),
 /// and summed into one stereo AAC track at 192 kbps. Video is still copied without re-encoding.
-pub fn trim_mixed(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32]) -> anyhow::Result<()> {
-    remix(src, dst, start, end, gains, None, &|_| {})
+pub fn trim_mixed(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
+    remix(src, dst, start, end, gains, None, &|_| {}, stop)
 }
 
 /// How a lopsided sound track gets back to the middle, keeping it stereo.
@@ -551,7 +631,8 @@ fn rewrite(src: &Path, dst: &Path, fixes: &[Option<Center>]) -> anyhow::Result<(
 
 /// trim_mixed, or with `enc` the video re-encoded to H.264 as it says. `progress` hears how far
 /// along it is (0 to 1) as video frames are encoded.
-fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Option<&Encode>, progress: &dyn Fn(f32)) -> anyhow::Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Option<&Encode>, progress: &dyn Fn(f32), stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     enum Out {
         Copy(u32),
         Mix(usize),
@@ -661,6 +742,7 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
         let mut held: Vec<(usize, i64, IMFSample)> = Vec::new();
         let mut wrote = 0u32;
         while done.iter().any(|d| !d) {
+            anyhow::ensure!(!stop(), "stopped");
             let (mut idx, mut flags, mut ts, mut sample) = (0u32, 0u32, 0i64, None);
             r.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
             let s = idx as usize;
@@ -796,12 +878,12 @@ fn plan(share: Share, w: u32, h: u32, fps: f64, secs: f64) -> anyhow::Result<Enc
 /// A copy of `src` for sharing at `dst` (see Share), with track 1's sound. On the graphics card
 /// when it can, else in software. `progress` hears how far along it is, 0 to 1 (twice, if a size
 /// preset came out too big and is made again).
-pub fn export(src: &Path, dst: &Path, share: Share, progress: &dyn Fn(f32)) -> anyhow::Result<()> {
+pub fn export(src: &Path, dst: &Path, share: Share, progress: &dyn Fn(f32), stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     let p = probe(src)?;
     let (secs, gains) = (p.secs, track1(p.tracks));
     let mut e = plan(share, p.size.0, p.size.1, p.fps.unwrap_or(60.0), secs)?;
     for again in [false, true] {
-        gpu_else_cpu(dst, e, &|| false, |e| remix(src, dst, 0.0, secs, &gains, Some(e), progress))?;
+        gpu_else_cpu(dst, e, stop, |e| remix(src, dst, 0.0, secs, &gains, Some(e), progress, stop))?;
         let Some(limit) = share.limit_mb().map(|mb| mb * 1_000_000) else { break };
         let got = std::fs::metadata(dst)?.len();
         if got <= limit {
@@ -823,7 +905,7 @@ const GIF_FPS: f64 = 15.0;
 /// `start`..`end` seconds of `src` as a looping GIF at `dst`, 480 px wide at 15 fps, no sound.
 /// It keeps the clip's speed: a frame the clip shows for longer (under 15 fps, or held) stays up
 /// as long. `progress` hears how far along it is, 0 to 1.
-pub fn save_gif(src: &Path, dst: &Path, start: f64, end: f64, progress: &dyn Fn(f32)) -> anyhow::Result<()> {
+pub fn save_gif(src: &Path, dst: &Path, start: f64, end: f64, progress: &dyn Fn(f32), stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     let (r, layout) = rgb_reader(src)?;
     let end = end.min(length(&r)?);
     anyhow::ensure!(end > start, "the end has to come after the start");
@@ -850,6 +932,7 @@ pub fn save_gif(src: &Path, dst: &Path, start: f64, end: f64, progress: &dyn Fn(
     let mut n = 0u32;
     let mut held: Option<IMFSample> = None;
     while n < due {
+        anyhow::ensure!(!stop(), "stopped");
         let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
         unsafe { r.ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))? };
         if ts > end_t || flags & END_OF_STREAM != 0 {
@@ -1635,6 +1718,7 @@ pub(crate) mod tests {
         assert!((l / r - 1.0).abs() < 0.01 && (l / l0 - 1.0).abs() < 0.1, "{l} vs {r}, left was {l0}");
         assert_eq!(audio_tracks(&fixed).unwrap(), 1);
         assert!((duration(&fixed).unwrap() - duration(&even).unwrap()).abs() < 0.2);
+        assert_eq!(crate::obs::differs(&fixed, &lopsided), None, "found right, so it takes the clip's place");
         for f in [&even, &lopsided, &fixed] {
             let _ = std::fs::remove_file(f);
         }
@@ -1647,17 +1731,63 @@ pub(crate) mod tests {
     }
 
     fn synth(dst: &Path, secs: u32, rgb: [u8; 3], sound: bool, fps: u32) {
-        init().unwrap();
-        let e = Encode { crop: [0, 0, 640, 360], width: 640, height: 360, fps: fps as f64, kbps: 1500, hw: false };
         let yuv = |r: f32, g: f32, b: f32| {
             let y = 16.0 + 0.257 * r + 0.504 * g + 0.098 * b;
             let u = 128.0 - 0.148 * r - 0.291 * g + 0.439 * b;
             let v = 128.0 + 0.439 * r - 0.368 * g - 0.071 * b;
             (y as u8, u as u8, v as u8)
         };
+        let (ww, hh) = (640usize, 360usize);
+        synth_with(dst, (640, 360), secs, fps, sound, &|f, px| {
+            let bar = (f * 8) % ww;
+            for y in 0..hh {
+                for x in 0..ww {
+                    let shade = 0.55 + 0.45 * (y as f32 / hh as f32);
+                    let (mut r, mut g, mut b) = (rgb[0] as f32 * shade, rgb[1] as f32 * shade, rgb[2] as f32 * shade);
+                    if x >= bar && x < bar + 60 {
+                        (r, g, b) = (240.0, 240.0, 230.0);
+                    }
+                    if y > hh * 3 / 4 && (x / 40) % 2 == 0 {
+                        (r, g, b) = (r * 0.5, g * 0.5, b * 0.5);
+                    }
+                    let (yy, u, vv) = yuv(r, g, b);
+                    px[y * ww + x] = yy;
+                    if y % 2 == 0 && x % 2 == 0 {
+                        let i = ww * hh + (y / 2) * ww + x;
+                        px[i] = u;
+                        px[i + 1] = vv;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Brightness (16 is black) and colour (128 is none) of the pixel at (x, y) of a frame.
+    pub(crate) type Scene<'a> = &'a dyn Fn(usize, usize, usize) -> (u8, u8);
+
+    /// A made-up clip of `scene`, like synth_clip, with a keyframe every 2 s as the recorder has.
+    pub(crate) fn synth_scene(dst: &Path, (w, h): (u32, u32), secs: u32, fps: u32, sound: bool, scene: Scene) {
+        let (ww, hh) = (w as usize, h as usize);
+        synth_with(dst, (w, h), secs, fps, sound, &|f, px| {
+            let (luma, colour) = px.split_at_mut(ww * hh);
+            for (i, v) in luma.iter_mut().enumerate() {
+                *v = scene(f, i % ww, i / ww).0;
+            }
+            for (i, v) in colour.iter_mut().enumerate() {
+                *v = scene(f, i % ww, i / ww * 2).1;
+            }
+        });
+    }
+
+    /// `draw` fills frame `f`'s NV12 pixels.
+    fn synth_with(dst: &Path, (width, height): (u32, u32), secs: u32, fps: u32, sound: bool, draw: &dyn Fn(usize, &mut [u8])) {
+        init().unwrap();
+        let e = Encode { crop: [0, 0, width, height], width, height, fps: fps as f64, kbps: 1500 * (width * height / 230_400), hw: false };
         unsafe {
             let w = sink_writer(dst, false).unwrap();
-            let v = w.AddStream(&video_type(&e, true).unwrap()).unwrap();
+            let h264 = video_type(&e, true).unwrap();
+            h264.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, 2 * fps).unwrap();
+            let v = w.AddStream(&h264).unwrap();
             w.SetInputMediaType(v, &video_type(&e, false).unwrap(), None).unwrap();
             let a = sound.then(|| {
                 let a = w.AddStream(&audio_type(true).unwrap()).unwrap();
@@ -1665,29 +1795,9 @@ pub(crate) mod tests {
                 a
             });
             w.BeginWriting().unwrap();
-            let (ww, hh) = (640usize, 360usize);
+            let mut px = vec![0u8; (width * height * 3 / 2) as usize];
             for f in 0..(secs * fps) as usize {
-                let mut px = vec![0u8; ww * hh * 3 / 2];
-                let bar = (f * 8) % ww;
-                for y in 0..hh {
-                    for x in 0..ww {
-                        let shade = 0.55 + 0.45 * (y as f32 / hh as f32);
-                        let (mut r, mut g, mut b) = (rgb[0] as f32 * shade, rgb[1] as f32 * shade, rgb[2] as f32 * shade);
-                        if x >= bar && x < bar + 60 {
-                            (r, g, b) = (240.0, 240.0, 230.0);
-                        }
-                        if y > hh * 3 / 4 && (x / 40) % 2 == 0 {
-                            (r, g, b) = (r * 0.5, g * 0.5, b * 0.5);
-                        }
-                        let (yy, u, vv) = yuv(r, g, b);
-                        px[y * ww + x] = yy;
-                        if y % 2 == 0 && x % 2 == 0 {
-                            let i = ww * hh + (y / 2) * ww + x;
-                            px[i] = u;
-                            px[i + 1] = vv;
-                        }
-                    }
-                }
+                draw(f, &mut px);
                 let t = (f as f64 * SEC / fps as f64) as i64;
                 w.WriteSample(v, &nv12_sample(&px, &e, t, 1.0).unwrap()).unwrap();
             }
@@ -1731,30 +1841,33 @@ pub(crate) mod tests {
         demo_clips(Path::new(&std::env::var("SYNTH_OUT").unwrap()));
     }
 
-    // The two slowest tests encode video (exports_a_real_clip_for_sharing, joins_real_clips) and
-    // are #[ignore]d, so a debug `cargo test` stays quick. Run them with:
+    // The two slowest tests encode full-size video (exports_a_real_clip_for_sharing,
+    // joins_real_clips) and are #[ignore]d. Run them with RV_CLIPS_DIR set to a folder of clips:
     // cargo test --release -- --ignored exports_a_real_clip_for_sharing joins_real_clips
 
-    /// Uses the newest real clip in the clips folder; skipped if there isn't one.
-    fn sample_clip() -> Option<std::path::PathBuf> {
-        let folder = crate::config::Config::load().folder;
-        std::fs::read_dir(folder)
-            .ok()?
+    /// The real clips in RV_CLIPS_DIR, newest first, for the #[ignore]d tests.
+    fn real_clips() -> Vec<std::path::PathBuf> {
+        let folder = crate::testing::real_clips().expect("RV_CLIPS_DIR");
+        let mut real: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) && !p.to_string_lossy().contains("(trim"))
-            .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+            .collect();
+        real.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+        assert!(!real.is_empty(), "no clips in RV_CLIPS_DIR");
+        real
     }
 
     #[test]
-    fn trims_a_real_clip_without_reencoding() {
-        let Some(src) = sample_clip() else { return };
+    fn trims_a_clip_without_reencoding() {
+        let src = tone_clip("instant-replay-trim-src.mp4");
         let len = duration(&src).unwrap();
         assert!(len > 5.0, "clip is {len} s");
         let dst = std::env::temp_dir().join("instant-replay-trim-test.mp4");
         let _ = std::fs::remove_file(&dst);
         let (start, end) = (len - 5.0, len);
-        trim(&src, &dst, start, end).unwrap();
+        trim(&src, &dst, start, end, &|| false).unwrap();
         let got = duration(&dst).unwrap();
         // Starts on a keyframe up to 2 s early (keyint_sec 2).
         assert!((4.5..=7.5).contains(&got), "trimmed clip is {got} s");
@@ -1766,32 +1879,23 @@ pub(crate) mod tests {
         let a = frame(&dst, 0.0, 160).unwrap();
         let b = frame(&dst, got - 0.5, 160).unwrap();
         assert!(a.width == 160 && a.height > 0 && b.rgba.len() == b.width * b.height * 4);
-        let _ = std::fs::remove_file(&dst);
-    }
-
-    #[test]
-    fn keyframe_decodes_a_real_clip() {
-        let Some(src) = sample_clip() else { return };
-        let f = keyframe(&src, duration(&src).unwrap() / 2.0, 160).unwrap();
-        assert!(f.width == 160 && f.height > 0 && f.rgba.len() == f.width * f.height * 4);
+        drop(audio);
+        for f in [&src, &dst] {
+            std::fs::remove_file(f).unwrap();
+        }
     }
 
     /// Loudness of each track in tone_clip, and their pitches.
     pub(crate) const TONES: [(f32, f32); 3] = [(0.5, 440.0), (0.3, 660.0), (0.2, 880.0)];
 
-    /// A test clip with three audio tracks of known sound, since the real clips may have only
-    /// one: the video of the smallest real clip (from a temp copy, so the original is never
-    /// touched) plus one steady sine tone per track (TONES). Written to %TEMP%\`name`; None if
-    /// there are no clips.
-    pub(crate) fn tone_clip(name: &str) -> Option<std::path::PathBuf> {
-        let folder = crate::config::Config::load().folder;
-        let real = std::fs::read_dir(folder)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
-            .min_by_key(|p| p.metadata().map(|m| m.len()).unwrap_or(u64::MAX))?;
-        Some(tone_clip_from(&real, name))
+    /// A made-up 8 s clip with three audio tracks of known sound: one steady sine tone per track
+    /// (TONES). Written to %TEMP%\`name`.
+    pub(crate) fn tone_clip(name: &str) -> std::path::PathBuf {
+        let video = std::env::temp_dir().join(format!("{name}.video.mp4"));
+        synth(&video, 8, [60, 120, 200], false, 30);
+        let clip = tone_clip_from(&video, name);
+        std::fs::remove_file(&video).unwrap();
+        clip
     }
 
     /// tone_clip with the video of `video` (copied first, never touched).
@@ -1870,7 +1974,7 @@ pub(crate) mod tests {
 
     #[test]
     fn peaks_follow_track_one() {
-        let Some(src) = tone_clip("instant-replay-peaks.mp4") else { return };
+        let src = tone_clip("instant-replay-peaks.mp4");
         let len = duration(&src).unwrap();
         let took = std::time::Instant::now();
         let p = peaks(&src, || true).unwrap();
@@ -1887,7 +1991,7 @@ pub(crate) mod tests {
 
     #[test]
     fn trim_mixed_makes_one_track_at_the_chosen_volumes() {
-        let Some(src) = tone_clip("instant-replay-mix-src.mp4") else { return };
+        let src = tone_clip("instant-replay-mix-src.mp4");
         assert_eq!(audio_tracks(&src).unwrap(), 3);
         let len = duration(&src).unwrap();
         assert!(len > 5.0, "clip is {len} s");
@@ -1907,7 +2011,7 @@ pub(crate) mod tests {
         ];
         for (gains, want) in cases {
             let _ = std::fs::remove_file(&dst);
-            trim_mixed(&src, &dst, start, end, &gains).unwrap();
+            trim_mixed(&src, &dst, start, end, &gains, &|| false).unwrap();
             let got = duration(&dst).unwrap();
             // Starts on a keyframe up to 2 s early (keyint_sec 2), like trim.
             assert!((4.5..=7.5).contains(&got), "trimmed clip is {got} s");
@@ -1920,31 +2024,22 @@ pub(crate) mod tests {
         let a = frame(&dst, duration(&dst).unwrap() - 0.5, 160).unwrap();
         assert!(a.width == 160 && a.height > 0);
 
-        assert!(trim_mixed(&src, &dst, start, end, &[1.0; 2]).is_err(), "wrong gain count is refused");
+        assert!(trim_mixed(&src, &dst, start, end, &[1.0; 2], &|| false).is_err(), "wrong gain count is refused");
         let _ = std::fs::remove_file(&dst);
         std::fs::remove_file(&src).unwrap();
     }
 
     #[test]
-    fn trim_mixed_on_a_real_clip() {
-        // The smallest real clip (any number of tracks), copied so the original is never touched.
-        let folder = crate::config::Config::load().folder;
-        let Some(real) = std::fs::read_dir(folder)
-            .ok()
-            .and_then(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))).min_by_key(|p| p.metadata().map(|m| m.len()).unwrap_or(u64::MAX)))
-        else {
-            return;
-        };
+    fn trim_mixed_on_a_clip_with_one_track() {
         let src = std::env::temp_dir().join("instant-replay-one-src.mp4");
-        std::fs::copy(&real, &src).unwrap();
+        synth_clip(&src, 8, [60, 120, 200]);
         let dst = std::env::temp_dir().join("instant-replay-one-test.mp4");
         let _ = std::fs::remove_file(&dst);
         let len = duration(&src).unwrap();
-        let tracks = audio_tracks(&src).unwrap();
-        assert!(tracks >= 1);
-        trim_mixed(&src, &dst, (len - 5.0).max(0.0), len, &vec![0.5; tracks]).unwrap();
+        assert_eq!(audio_tracks(&src).unwrap(), 1);
+        trim_mixed(&src, &dst, len - 5.0, len, &[0.5], &|| false).unwrap();
         let got = duration(&dst).unwrap();
-        assert!((4.5..=7.5).contains(&got) || len < 5.0, "trimmed clip is {got} s");
+        assert!((4.5..=7.5).contains(&got), "trimmed clip is {got} s");
         assert_eq!(audio_tracks(&dst).unwrap(), 1);
         let _ = std::fs::remove_file(&dst);
         std::fs::remove_file(&src).unwrap();
@@ -1952,12 +2047,12 @@ pub(crate) mod tests {
 
     #[test]
     fn trim_keeps_track_order_and_starts_with_sound() {
-        let Some(src) = tone_clip("instant-replay-order-src.mp4") else { return };
+        let src = tone_clip("instant-replay-order-src.mp4");
         let len = duration(&src).unwrap();
         let dst = std::env::temp_dir().join("instant-replay-order-test.mp4");
         let _ = std::fs::remove_file(&dst);
         // Start mid group, so the cut opens on a keyframe before it.
-        trim(&src, &dst, len - 5.0, len).unwrap();
+        trim(&src, &dst, len - 5.0, len, &|| false).unwrap();
         assert_eq!(audio_tracks(&dst).unwrap(), 3);
         // Each track still holds its own tone.
         for (t, &(amp, _)) in TONES.iter().enumerate() {
@@ -2001,7 +2096,7 @@ pub(crate) mod tests {
         let mov = dir.join("rv-trim-tones.mov");
         std::fs::rename(tone_clip_from(&video, "rv-trim-tones.mp4"), &mov).unwrap();
         let (cut, again) = (dir.join("rv-trim-mov-cut.mp4"), dir.join("rv-trim-reencoded.mp4"));
-        trim(&mov, &cut, 3.0, 6.0).unwrap();
+        trim(&mov, &cut, 3.0, 6.0, &|| false).unwrap();
         assert_eq!(audio_tracks(&cut).unwrap(), 3);
         for (t, &(amp, _)) in TONES.iter().enumerate() {
             let mut g = [0.0; 3];
@@ -2009,7 +2104,7 @@ pub(crate) mod tests {
             let p = peak(&cut, 0.0, true, &g);
             assert!((amp - 0.05..amp + 0.05).contains(&p), "track {} peaks at {p}, expected {amp}", t + 1);
         }
-        reencode_cut(&mov, &again, 3.0, 6.0).unwrap();
+        reencode_cut(&mov, &again, 3.0, 6.0, &|| false).unwrap();
         assert_eq!(audio_tracks(&again).unwrap(), 1);
         let p = peak(&again, 0.0, true, &[1.0]);
         assert!((0.45..0.55).contains(&p), "track 1 peaks at {p}");
@@ -2070,7 +2165,7 @@ pub(crate) mod tests {
         let (src, dst) = (std::env::temp_dir().join("rv-silent.mp4"), std::env::temp_dir().join("rv-silent-720p.mp4"));
         synth(&src, 2, [90, 120, 60], false, 30);
         assert_eq!(audio_tracks(&src).unwrap(), 0);
-        export(&src, &dst, Share::P720, &|_| {}).unwrap();
+        export(&src, &dst, Share::P720, &|_| {}, &|| false).unwrap();
         assert_eq!(audio_tracks(&dst).unwrap(), 0);
         assert!(duration(&dst).unwrap() > 1.5);
         for f in [&src, &dst] {
@@ -2080,19 +2175,19 @@ pub(crate) mod tests {
 
     /// Each share preset on ~10 s of a real clip (a trimmed temp copy).
     #[test]
-    #[ignore = "slow: encodes every share preset (about 45 s in a debug build)"]
+    #[ignore = "slow, and needs real clips (RV_CLIPS_DIR): encodes every share preset at full size"]
     fn exports_a_real_clip_for_sharing() {
-        let Some(real) = sample_clip() else { return };
+        let real = real_clips().remove(0);
         let src = std::env::temp_dir().join("instant-replay-share-src.mp4");
         let len = duration(&real).unwrap();
-        trim(&real, &src, (len - 10.0).max(0.0), len).unwrap();
+        trim(&real, &src, (len - 10.0).max(0.0), len, &|| false).unwrap();
         let (len, src_bytes) = (duration(&src).unwrap(), std::fs::metadata(&src).unwrap().len());
         for share in [Share::Discord10, Share::Discord50, Share::P720, Share::Vertical] {
             let dst = std::env::temp_dir().join(format!("instant-replay-share-{}.mp4", share.label()));
             let _ = std::fs::remove_file(&dst);
             let took = std::time::Instant::now();
             let last = std::sync::Mutex::new(0.0f32);
-            export(&src, &dst, share, &|f| *last.lock().unwrap() = f).unwrap();
+            export(&src, &dst, share, &|f| *last.lock().unwrap() = f, &|| false).unwrap();
             let bytes = std::fs::metadata(&dst).unwrap().len();
             let got = duration(&dst).unwrap();
             let f = frame(&dst, got / 2.0, 4000).unwrap();
@@ -2120,10 +2215,9 @@ pub(crate) mod tests {
     /// the loud moments, and saves a frame at each plus a 4 s GIF at the first into target\bench
     /// to look at. Prints what it finds rather than asserting much.
     #[test]
-    #[ignore]
+    #[ignore = "needs real clips (RV_CLIPS_DIR)"]
     fn real_clip_bench() {
-        let folder = crate::config::Config::load().folder;
-        let Some(real) = std::fs::read_dir(folder).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))).max_by_key(|p| p.metadata().map(|m| m.len()).unwrap_or(0)) else { return };
+        let real = real_clips().into_iter().max_by_key(|p| p.metadata().map(|m| m.len()).unwrap_or(0)).unwrap();
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(r"target\bench");
         let _ = std::fs::remove_dir_all(&out);
         std::fs::create_dir_all(&out).unwrap();
@@ -2134,7 +2228,7 @@ pub(crate) mod tests {
         for share in [Share::Discord10, Share::Discord50, Share::P720, Share::Vertical] {
             let dst = std::env::temp_dir().join(format!("instant-replay-bench-{}.mp4", share.label()));
             let took = std::time::Instant::now();
-            match export(&src, &dst, share, &|_| {}) {
+            match export(&src, &dst, share, &|_| {}, &|| false) {
                 Ok(()) => {
                     let f = frame(&dst, 1.0, 4000).unwrap();
                     eprintln!("{share:?}: {:.1} s, {:.1} MB, {}x{}", took.elapsed().as_secs_f64(), std::fs::metadata(&dst).unwrap().len() as f64 / 1e6, f.width, f.height);
@@ -2153,24 +2247,23 @@ pub(crate) mod tests {
         }
         if let Some(&t) = loud.first() {
             let took = std::time::Instant::now();
-            save_gif(&src, &out.join("loud-0.gif"), (t - 2.0).max(0.0), t + 2.0, &|_| {}).unwrap();
+            save_gif(&src, &out.join("loud-0.gif"), (t - 2.0).max(0.0), t + 2.0, &|_| {}, &|| false).unwrap();
             eprintln!("GIF of 4 s: {:.1} s, {:.1} MB", took.elapsed().as_secs_f64(), std::fs::metadata(out.join("loud-0.gif")).unwrap().len() as f64 / 1e6);
         }
         std::fs::remove_file(&src).unwrap();
     }
 
-    /// 3 s of a temp copy of a real clip as a GIF: 480 wide, ~45 frames, looping.
+    /// 3 s of a clip as a GIF: 480 wide, ~45 frames, looping.
     #[test]
-    fn saves_a_real_clip_part_as_gif() {
-        let Some(real) = sample_clip() else { return };
+    fn saves_a_clip_part_as_gif() {
         let src = std::env::temp_dir().join("instant-replay-gif-src.mp4");
-        std::fs::copy(&real, &src).unwrap();
+        synth_clip(&src, 8, [60, 120, 200]);
         let dst = std::env::temp_dir().join("instant-replay-gif-test.gif");
         let _ = std::fs::remove_file(&dst);
         let at = duration(&src).unwrap() / 2.0;
         let took = std::time::Instant::now();
         let last = std::sync::Mutex::new(0.0f32);
-        save_gif(&src, &dst, at, at + 3.0, &|f| *last.lock().unwrap() = f).unwrap();
+        save_gif(&src, &dst, at, at + 3.0, &|f| *last.lock().unwrap() = f, &|| false).unwrap();
         let bytes = std::fs::read(&dst).unwrap();
         let mut opts = gif::DecodeOptions::new();
         opts.set_color_output(gif::ColorOutput::Indexed);
@@ -2190,8 +2283,10 @@ pub(crate) mod tests {
         assert!((295..=305).contains(&delay), "{delay} cs long");
         assert!(bytes.len() > 50_000 && bytes.len() < 15_000_000, "{} bytes", bytes.len());
         assert!(*last.lock().unwrap() > 0.9, "progress reached the end");
-        // Too long is refused.
-        assert!(save_gif(&src, &dst, 0.0, GIF_MAX_SECS + 1.0, &|_| {}).is_err());
+        // Too long is refused. (A part that ends past the clip's end goes up to it, so the clip has to
+        // be longer than that.)
+        synth(&src, GIF_MAX_SECS as u32 + 2, [60, 120, 200], false, 5);
+        assert!(save_gif(&src, &dst, 0.0, GIF_MAX_SECS + 1.0, &|_| {}, &|| false).is_err());
         let _ = std::fs::remove_file(&dst);
         std::fs::remove_file(&src).unwrap();
     }
@@ -2204,7 +2299,7 @@ pub(crate) mod tests {
         synth(&src, 3, [70, 110, 160], false, 10);
         let p = probe(&src).unwrap();
         assert!(p.fps.is_some_and(|f| (f - 10.0).abs() < 0.1) && p.tracks == 0 && p.size == (640, 360), "{p:?}");
-        save_gif(&src, &dst, 0.5, 2.5, &|_| {}).unwrap();
+        save_gif(&src, &dst, 0.5, 2.5, &|_| {}, &|| false).unwrap();
         let bytes = std::fs::read(&dst).unwrap();
         let mut opts = gif::DecodeOptions::new();
         opts.set_color_output(gif::ColorOutput::Indexed);
@@ -2267,22 +2362,14 @@ pub(crate) mod tests {
     }
 
     /// The last ~4 s of each of the two newest real clips (or the newest twice), as temp copies.
-    fn two_short_clips(tag: &str) -> Option<[std::path::PathBuf; 2]> {
-        let folder = crate::config::Config::load().folder;
-        let mut real: Vec<_> = std::fs::read_dir(folder)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) && !p.to_string_lossy().contains("(trim"))
-            .collect();
-        real.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
-        let pick = [real.first()?.clone(), real.get(1).or(real.first())?.clone()];
-        Some([0, 1].map(|i| {
-            let dst = std::env::temp_dir().join(format!("instant-replay-{tag}-{i}.mp4"));
-            let len = duration(&pick[i]).unwrap();
-            trim(&pick[i], &dst, (len - 4.0).max(0.0), len).unwrap();
+    fn two_short_clips() -> [std::path::PathBuf; 2] {
+        let real = real_clips();
+        [0, 1].map(|i| {
+            let (clip, dst) = (real.get(i).unwrap_or(&real[0]), std::env::temp_dir().join(format!("instant-replay-join-{i}.mp4")));
+            let len = duration(clip).unwrap();
+            trim(clip, &dst, (len - 4.0).max(0.0), len, &|| false).unwrap();
             dst
-        }))
+        })
     }
 
     /// A part of `path` with track 1 at full volume, the way a clip plays.
@@ -2293,12 +2380,12 @@ pub(crate) mod tests {
     /// Two clips joined: as long as both, the first one's size and frame rate even when the second
     /// is smaller; with fades, it opens on black. Parts of one clip add up the same way.
     #[test]
-    #[ignore = "slow: encodes two joins (about 20 s in a debug build)"]
+    #[ignore = "slow, and needs real clips (RV_CLIPS_DIR): encodes two joins at full size"]
     fn joins_real_clips() {
-        let Some([a, b]) = two_short_clips("join") else { return };
+        let [a, b] = two_short_clips();
         // The second at 720p, so it has to be scaled up to fit.
         let b720 = std::env::temp_dir().join("instant-replay-join-720.mp4");
-        export(&b, &b720, Share::P720, &|_| {}).unwrap();
+        export(&b, &b720, Share::P720, &|_| {}, &|| false).unwrap();
         // Only 1.5 s of it: scaling up is slow in a debug build.
         let (la, lb) = (duration(&a).unwrap(), 1.5);
         let fa = frame(&a, 1.0, 4000).unwrap();
@@ -2339,7 +2426,8 @@ pub(crate) mod tests {
     /// sound as long as the video, faded out at the end.
     #[test]
     fn joins_with_music() {
-        let Some([a, b]) = two_short_clips("music") else { return };
+        let a = std::env::temp_dir().join("instant-replay-music-src.mp4");
+        synth_clip(&a, 4, [60, 120, 200]);
         // 1 s of a 440 Hz tone at half volume: 44.1 kHz mono 16-bit, so it has to be converted.
         let wav = std::env::temp_dir().join("instant-replay-music.wav");
         let pcm: Vec<u8> = (0..44_100).flat_map(|k| ((0.5 * (k as f32 * 440.0 * std::f32::consts::TAU / 44_100.0).sin() * 32767.0) as i16).to_le_bytes()).collect();
@@ -2378,7 +2466,7 @@ pub(crate) mod tests {
         assert!(start > 0.4 && looped > 0.35, "the tune plays, and again after 1 s");
         assert!(end < 0.1, "faded out at the end");
         drop(src);
-        for f in [a, b, wav, dst] {
+        for f in [a, wav, dst] {
             std::fs::remove_file(f).unwrap();
         }
     }
@@ -2416,7 +2504,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir();
         let (wide, vert, dst) = (dir.join("rv-fit-wide.mp4"), dir.join("rv-fit-vertical.mp4"), dir.join("rv-fit-join.mp4"));
         synth(&wide, 2, [200, 40, 40], false, 30);
-        export(&wide, &vert, Share::Vertical, &|_| {}).unwrap();
+        export(&wide, &vert, Share::Vertical, &|_| {}, &|| false).unwrap();
         assert_eq!(probe(&vert).unwrap().size, (202, 360));
         join(&[part(&wide, 0.0, 1.0), part(&vert, 0.0, 1.0)], &dst, false, None, &|_| {}, &|| false).unwrap();
         let f = frame(&dst, 1.5, 4000).unwrap();
@@ -2478,14 +2566,5 @@ pub(crate) mod tests {
         assert!(rest.len() == 96 && rest.iter().all(|x| *x == 0.0));
         m.end(0);
         assert!(m.done());
-    }
-
-    #[test]
-    fn thumbnail_from_a_real_clip() {
-        let Some(src) = sample_clip() else { return };
-        let f = frame(&src, 1.0, 192).unwrap();
-        assert!(f.width <= 192 && f.width > 100 && f.height > 50);
-        // Not a blank frame.
-        assert!(f.rgba.chunks(4).any(|p| p[0] > 20 || p[1] > 20 || p[2] > 20));
     }
 }

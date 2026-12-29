@@ -208,7 +208,7 @@ impl App {
     /// The clashes `check_conflicts` found, for `only` one key or all of them.
     pub(crate) fn conflict_notes(&self, ui: &mut egui::Ui, only: Option<Target>) {
         for (target, text) in self.conflicts.iter().filter(|(t, _)| only.is_none_or(|o| o == *t)) {
-            ui.label(RichText::new(format!("{}: {text}", target.name())).small().color(pal().amber));
+            note(ui, RichText::new(format!("{}: {text}", target.name())).small().color(pal().amber));
         }
     }
 
@@ -263,14 +263,18 @@ impl App {
     pub(crate) fn hotkey_button(&mut self, ui: &mut egui::Ui, target: Target, hint: &str, width: f32) {
         let current = self.hotkey_of(target).clone();
         let capturing = self.capturing == Some(target);
-        let width = width.max(150.0);
+        // In groups the key sits at the right edge, only as wide as it is.
+        let width = if grouped() { 80.0 } else { width.max(150.0) };
+        let say = |r: &egui::Response, key: &str| r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), format!("{} key: {key}", target.name())));
         // A set key shows as keycaps, measured first so the button fits them.
         if !capturing && !current.is_empty() {
             let w = keycaps(&ui.painter().with_clip_rect(egui::Rect::NOTHING), egui::Pos2::ZERO, &current);
             // Unframed, the keycaps are the button; its frame only shows on hover.
             let button = egui::Button::new("").min_size(egui::vec2((w + 24.0).max(width), H_BIG)).frame_when_inactive(look().keycap.framed);
             let r = ui.add_enabled(self.capturing.is_none(), button).on_hover_text(hint);
-            keycaps(ui.painter(), egui::pos2(r.rect.left() + 12.0, r.rect.center().y), &current);
+            let left = if grouped() { r.rect.right() - 12.0 - w } else { r.rect.left() + 12.0 };
+            keycaps(ui.painter(), egui::pos2(left, r.rect.center().y), &current);
+            say(&r, &current);
             if r.clicked() {
                 self.start_capture(target, ui.ctx());
             }
@@ -284,7 +288,9 @@ impl App {
                 Some(k) => ("NOT SET", k.face.font(k.size)),
                 None => ("Not set", egui::FontId::proportional(14.0)),
             };
-            ui.painter().text(egui::pos2(r.rect.left() + 12.0, r.rect.center().y), egui::Align2::LEFT_CENTER, text, font, pal().muted);
+            let (at, align) = if grouped() { (r.rect.right() - 12.0, egui::Align2::RIGHT_CENTER) } else { (r.rect.left() + 12.0, egui::Align2::LEFT_CENTER) };
+            ui.painter().text(egui::pos2(at, r.rect.center().y), align, text, font, pal().muted);
+            say(&r, "not set");
             if r.clicked() {
                 self.start_capture(target, ui.ctx());
             }
@@ -310,7 +316,7 @@ impl App {
         // One width for every key button (the widest set key's), so they look like one set.
         let measure = ui.painter().with_clip_rect(egui::Rect::NOTHING);
         let width = Target::ALL.into_iter().filter_map(|t| Some(keycaps(&measure, egui::Pos2::ZERO, Some(self.hotkey_of(t).as_str()).filter(|k| !k.is_empty())?) + 24.0)).fold(150.0, f32::max);
-        card(ui, "Keys", |ui| {
+        group(ui, "Keys", |ui| {
             let keeps = mmss(self.cfg.buffer_secs);
             let keys = [
                 (Target::Save, format!("Saves the last {keeps}, even in a game. OBS listens for it; takes effect after Save. {PRESS}")),
@@ -342,17 +348,17 @@ impl App {
                 // key just picked couldn't be used (it goes when a key is next being set).
                 if self.capturing == Some(target) {
                     if let Some(why) = hotkey::rejected().and_then(hotkey::refusal) {
-                        ui.label(RichText::new(why).small().color(pal().amber));
+                        note(ui, RichText::new(why).small().color(pal().amber));
                     }
                 } else if target.key(&self.cfg) != target.key(&self.saved) {
-                    ui.label(RichText::new(UNSAVED_KEY).small().color(pal().muted));
+                    note(ui, RichText::new(UNSAVED_KEY).small().color(pal().muted));
                 }
                 if let Some((_, why)) = self.capture_error.as_ref().filter(|(t, _)| *t == target) {
-                    ui.label(RichText::new(why).small().color(pal().red));
+                    note(ui, RichText::new(why).small().color(pal().red));
                 }
             }
             if let Some(err) = &self.hotkey_error {
-                ui.colored_label(pal().red, err);
+                note(ui, RichText::new(err).color(pal().red));
             }
             self.check_conflicts();
             self.conflict_notes(ui, None);
@@ -382,20 +388,20 @@ impl App {
             (true, false) => "Turn off NVIDIA's overlay",
             _ => "Turn off AMD's overlay (untested)",
         };
-        card(ui, "Graphics card overlay", |ui| {
+        group(ui, "Graphics card overlay", |ui| {
             let step = |ui: &mut egui::Ui, text: String| {
-                ui.label(RichText::new(format!("•  {text}")).color(pal().text)).on_hover_text("Change it there yourself, or tick the box above.");
+                note(ui, RichText::new(format!("•  {text}")).color(pal().text)).on_hover_text("Change it there yourself, or turn on the setting above.");
             };
             if !off {
                 if on {
-                    ui.label(RichText::new("NVIDIA's overlay is on. Its Instant Replay records alongside ours, and its keys (Alt+F10, Alt+R and more) work in both apps.").small().color(pal().amber));
+                    note(ui, RichText::new("NVIDIA's overlay is on. Its Instant Replay records alongside ours, and its keys (Alt+F10, Alt+R and more) work in both apps.").small().color(pal().amber));
                 }
                 if amd_replay {
-                    ui.label(RichText::new("AMD Software's Instant Replay is on. It records in the background too, using the same video encoder.").small().color(pal().amber))
+                    note(ui, RichText::new("AMD Software's Instant Replay is on. It records in the background too, using the same video encoder.").small().color(pal().amber))
                         .on_hover_text("Two recorders on one GPU can drop frames in clips and cost FPS in games.");
                 }
                 for (combo, name) in &clashes {
-                    ui.label(RichText::new(format!("AMD Software also uses {combo}, set here for \"{name}\", so both apps would react to it.")).small().color(pal().amber))
+                    note(ui, RichText::new(format!("AMD Software also uses {combo}, set here for \"{name}\", so both apps would react to it.")).small().color(pal().amber))
                         .on_hover_text("Pick another key here, or change AMD's.");
                 }
             }
@@ -406,7 +412,7 @@ impl App {
             if has_amd {
                 hover.push("AMD: sets the values AMD Software keeps for its Instant Replay and Use Hotkeys switches. Not tried on a PC with AMD Software yet. AMD Software reads them when it starts: restart the PC, then check that Record & Stream > Instant Replay and Hotkeys > Use Hotkeys are off. If they aren't, switch them off there and tell us.");
             }
-            hover.push("Unticking it, or Remove, puts your own settings back.");
+            hover.push("Turning this off, or Remove, puts your own settings back.");
             if allowed_checkbox(ui, allowed, &mut off, label, crate::instance::TWEAKS_OFF).on_hover_text(hover.join("\n")).changed() {
                 if has_nvidia {
                     self.cfg.nvidia_off = off;
@@ -417,18 +423,18 @@ impl App {
             }
             if has_nvidia {
                 if allowed && self.saved.nvidia_off && !on && running {
-                    ui.label(RichText::new("Switched off, but NVIDIA's overlay is still running. Restart the PC to finish.").small().color(pal().muted));
+                    note(ui, RichText::new("Switched off, but NVIDIA's overlay is still running. Restart the PC to finish.").small().color(pal().muted));
                 } else if !on && !running {
-                    status(ui, true, RichText::new("NVIDIA's overlay is off").small(), accent_light(), 12.0);
+                    block(ui, |ui| status(ui, true, RichText::new("NVIDIA's overlay is off").small(), accent_light(), 12.0));
                 }
             }
             if has_amd && allowed && self.saved.amd_off {
-                ui.label(RichText::new("AMD Software reads this when it starts: restart the PC, then check that Record & Stream > Instant Replay and Hotkeys > Use Hotkeys are off. If they aren't, switch them off there and tell us.").small().color(pal().muted));
+                note(ui, RichText::new("AMD Software reads this when it starts: restart the PC, then check that Record & Stream > Instant Replay and Hotkeys > Use Hotkeys are off. If they aren't, switch them off there and tell us.").small().color(pal().muted));
             }
             if !off {
                 // Only above the steps below, when there are any.
                 if has_nvidia || amd_replay || !clashes.is_empty() {
-                    ui.label(RichText::new("Or switch it off yourself:").small().color(pal().muted));
+                    note(ui, RichText::new("Or switch it off yourself:").small().color(pal().muted));
                 }
                 if has_nvidia {
                     step(ui, "NVIDIA app > Settings > Features > NVIDIA Overlay > Off".into());
@@ -440,7 +446,7 @@ impl App {
                     step(ui, format!("AMD Software > Settings > Hotkeys: change or turn off {combo}"));
                 }
             }
-            ui.horizontal(|ui| {
+            block(ui, |ui| ui.horizontal(|ui| {
                 if has_nvidia
                     && !off
                     && let Some(exe) = nvidia_app()
@@ -452,7 +458,7 @@ impl App {
                 if button(ui, "Check again").on_hover_text("Looks again for NVIDIA's overlay and AMD Software").clicked() {
                     (self.nvidia, self.amd) = (None, None);
                 }
-            });
+            }));
         });
     }
 }

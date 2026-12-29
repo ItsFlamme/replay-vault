@@ -2,6 +2,63 @@
 
 Notable changes in each release. The app's What's new page is built from this file.
 
+## 0.3.0
+
+### New
+
+- The Minimalist theme has a new look: warm graphite or paper colors, Windows' own typeface and thin-line icons, so your clips carry the color. Retro looks the same as before.
+- A bar across the top always shows the Instant replay switch, what's being kept and Save clip with its key.
+- The sidebar can be closed for more room, with the button at the top left or Ctrl+B. The app remembers it. While it's closed, Clips and Settings are menus in the top bar.
+- A button in the top bar switches between light and dark.
+- Trim and Share show on a clip's picture when you point at it or reach it with Tab.
+- Sound settings stay with your device. When a mixer, headset or mic drops out and comes back, also on another USB port where Windows takes it for a new one, its channels go back on their tracks by themselves, without losing the replay so far. A popup says when a device you record disconnects, when it's back, and when only some of its channels are.
+- A mic is only turned on that way when it's surely the same one and you didn't turn it off last. Otherwise Audio offers the setup it had, with one click, and says so when that turns a mic on. A mic you turned off is off on every USB port.
+- The same offer is there for a device that came back as a new one before this version and that you set up again.
+- When you make another device Windows' default one, the recorder checks right away that no sound is recorded twice, without a restart.
+- A sound device with a setup that isn't connected stays listed on Audio, marked not connected, and the list refreshes by itself.
+- A popup says when you're in a game and instant replay is off, with the key that turns it on, or that the recorder isn't running. Once per game, and not when you turned it off during that game and haven't turned it on again since. Remind me in a game when instant replay is off in General turns it off.
+- After the PC slept or hibernated, instant replay starts over by itself once the PC is awake, so a clip never holds the time it slept. The recorder isn't restarted for it unless that's needed, replay you turned off or that was paused stays so, and a full recording goes on.
+- A trim, share copy, GIF and upload can be cancelled while it's running, beside its progress, like a montage. What was made so far is removed, and the clip and earlier copies stay as they are. An upload can be cancelled until all of it is sent; after that its link is kept as usual.
+- When a saved clip of 15 seconds or more is black from start to end, a popup says so, and Video says the likely reason and what to try until a clip has a picture again. A dark game, a loading screen with anything on it, a menu or a still desktop doesn't count.
+
+### Changed
+
+- Clips: your newest clip leads the page with its whole picture, and the rest follow by day.
+- An open clip shows the video as big as fits, with the timeline under it. Trimming has its own panel on the right, so Save stays on screen.
+- When a trim, copy or drag out of an open clip doesn't work, the reason shows there, not only back on Clips. (In Retro, a failed copy or drag shows there only while a trim is open.)
+- Settings are rows in groups, with the name on the left and the control on the right: switches for on and off, a row of choices for short lists and a dropdown for long ones. Nothing was removed, and your settings stay as they are.
+- On Video, the quality choices are in a dropdown that says what each one makes. On Audio, so are the ways to save sound, and Refresh devices is at the bottom of the page.
+- On Help, Restart recorder is beside how recording is going.
+- Setup and the app's dialogs match the new look, with more room around their text.
+- Switches, choices and keys now tell screen readers what they are and whether they're on, and text boxes, numbers and sliders in the settings say what they're for.
+- The cleanup and archive rules turn on or off with a click on their name too.
+
+### Fixed
+
+- Stars, tags, notes and share links are never replaced by an empty or older copy because another program held their file for a moment. While one can't be read, the app says so, changes nothing, tries again by itself and holds auto-cleanup. One that couldn't be saved is saved again a few seconds later, or as the app closes, or at the next start.
+- When a stars, tags, notes or share links file is damaged, its backup is used and the app says so. With no backup, it says that. The damaged file is kept beside it. If your stars came from a backup, auto-cleanup waits until you star or unstar a clip or choose Go on with these stars in General > Storage, also after a restart.
+- If the link of a clip you just uploaded can't be saved on this PC yet, the app keeps it, also after a restart, tries again until it's saved, and gives you the address that deletes the upload in case that never works. Before, it could be lost without a word. Nothing is uploaded while the share links can't be read.
+- A new share link no longer replaces an older one filed under the same name, like a deleted clip's. The older one is listed with the share links of deleted clips in General.
+- Starring a clip while another program holds the file no longer makes the window stand still for a second.
+- When you change the clips folder while the share links can't be read, they follow to the new folder once they can.
+- A clip you star, tag or note just as the app finds a renamed clip in its place keeps what you gave it.
+- Deleting a clip's share link no longer says it worked when the link wasn't found.
+- Auto-cleanup stops when the Recycle Bin is full, so Windows never deletes older things in it for good to make room for your clips. It goes on by itself once there's room, also when the bin fills up just as a clip is moved, and its preview says so when there's more to remove than the bin takes.
+- Auto-cleanup and the archive go by when a clip came into the clips folder, not only by its own date, so an old video you copy in isn't taken right away.
+- A clip that auto-cleanup removed and you restored from the Recycle Bin stays, also after a restart. It isn't taken again and doesn't count toward the size.
+- Auto-cleanup and the archive wait an hour after the PC's clock is changed, so there's time to set a wrong date right before it makes every clip look old. The wait goes on after a restart, and it also starts when the clock went back, or on by more than 8 days, since the app last ran. General > Storage says so.
+- The archive removes a clip from the clips folder only once its copy is written to the archive's disk and checked, so a power cut or a drive that drops can't lose it. Evening out a clip's sound checks its new copy the same way before it replaces the clip.
+- When the archive's drive or NAS drops or fills up partway, the clips still to go wait, and the archive goes on by itself once it's back or has room. Before, they were left alone until the next start. The same goes for an archive folder the app can't write in. If it's only one game's folder there, the other games' clips still go. General > Storage says when the drive is full or can't be written to.
+- The archive never replaces a file that gets the same name while a clip is on its way there: the clip takes the next free name.
+- With Pause instant replay when no game is open turned on, replay comes back when a game opens even while the app's window is minimized, while replay is just pausing or after a pause that failed. It could stay off for the whole game. Replay you turned off yourself is no longer taken for paused.
+- A game that opens while the recorder is restarting gets its instant replay, and the key that turns replay on and off works both ways meanwhile: the app remembers what you want and does it as soon as the recorder is back.
+- Changing the clips folder to one with other OBS recordings in it no longer renames, moves or announces them as your clips. The same goes for another OBS that records into the clips folder. The app now only picks up files its own recorder says it wrote.
+- A clip still being saved when you change the clips folder is named as usual in the old folder, and Clip not saved no longer shows for it.
+- The Recording popup, the red tray icon and the status now show only once the recorder says a full recording has started. When one doesn't start, or stops by itself (a full drive, say), a popup says so, with the recorder's reason if it gives one, and the next press of the key starts a new one. When stopping one gets no answer and it's still running, the next press stops it.
+- The tray icon and menu, display changes, exports and keys now also keep working while the window is minimized, and a playing clip pauses.
+- A display change that waits for a game or a full recording to end is no longer forgotten.
+- A clip saved while Windows' firewall prompt is in front no longer makes a game called Windows Security (on an English Windows). It goes to Desktop, like other clips with no game in front.
+
 ## 0.2.4
 
 ### Fixed

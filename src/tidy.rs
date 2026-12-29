@@ -1017,6 +1017,8 @@ mod tests {
             let at = "dir().join(\"";
             found.extend(code.match_indices(at).filter(|(i, _)| !code[..*i].ends_with("temp_")).filter_map(|(i, _)| code[i + at.len()..].split('"').next()).filter(|n| n.ends_with(".json")).map(String::from));
         }
+        // What a close keeps beside a held file (`Kept::late_file`), for each store kept in memory.
+        found.extend(["favorites", "tags", "notes", "lost", "uploads"].map(|kept| format!("{kept}.late.json")));
         assert_eq!(found, clips::STORE_FILES.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>());
     }
 }

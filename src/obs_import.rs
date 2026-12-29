@@ -107,7 +107,7 @@ fn import_audio(cfg: &mut Config, scenes: &Value, basic: &Ini, present: &[Device
         let Some(dev) = present.iter().find(|d| d.key == key) else { continue };
         // OBS puts a new source on all six tracks unless changed.
         let mixers = s["mixers"].as_u64().unwrap_or(0x3f);
-        let sel = found.entry(key).or_insert_with(|| DeviceSel { name: dev.name.clone(), tracks: [false; 6] });
+        let sel = found.entry(key).or_insert_with(|| DeviceSel { name: dev.name.clone(), tracks: [false; 6], ..Default::default() });
         for (i, b) in obs_tracks.iter().enumerate() {
             sel.tracks[i] |= mixers & (1 << b) != 0;
         }
@@ -231,7 +231,7 @@ mod tests {
     use serde_json::json;
 
     fn dev(key: &str, name: &str) -> Device {
-        Device { key: key.into(), name: name.into() }
+        Device { key: key.into(), name: name.into(), ..Default::default() }
     }
 
     /// Like a real OBS setup: a mic and a playback device on tracks 1 and 2 (recording tracks 1

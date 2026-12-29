@@ -1,6 +1,7 @@
 //! Website demo loops: frame sequences of the real UI, written to
 //! `SCREENS_OUT\demos\<name>\0000.png ...` for ffmpeg to turn into short videos. Reads the clips in
 //! `SCREENS_FOLDER` and changes nothing (exports and Discord posts are only shown, never run).
+//! Scrubbing shows keyframes, so short clips need one every half second to look alive.
 //! Run on demand: `cargo test --bin replay-vault -- --ignored --exact tests::demos::demos` with both
 //! variables set (see the vault's Website note for the clips and the ffmpeg lines).
 use super::*;
@@ -72,7 +73,7 @@ fn demos() {
     let folder = std::env::var("SCREENS_FOLDER").expect("SCREENS_FOLDER");
     let newest = clips::list(&folder, 1).first().expect("a demo clip").path.clone();
 
-    // Clips page: still for the hero, then hover-scrubbing across the first two cards.
+    // Clips page: still for the hero, then hover-scrubbing across the leading clip and the next one.
     {
         let f = folder.clone();
         let mut h = egui_kittest::Harness::builder().with_size(SIZE).with_accessibility_check(false).wgpu().build_eframe(move |cc| demo_app(cc, &f));
@@ -80,9 +81,11 @@ fn demos() {
         h.render().unwrap().save(out.join("home.png")).unwrap();
         let mut fr = Frames::new(&out, "scrub");
         fr.hold(&mut h, 8);
-        for (from, to) in [(262.0, 500.0), (542.0, 780.0)] {
+        for n in 0..2 {
+            let pic = h.query_all_by_label_contains("Play ").nth(n).unwrap().rect();
             for k in 0..=40 {
-                h.hover_at(egui::pos2(from + (to - from) * k as f32 / 40.0, 240.0));
+                // Below Trim and Share, which stop the look through the clip.
+                h.hover_at(egui::pos2(pic.left() + 8.0 + (pic.width() - 16.0) * k as f32 / 40.0, pic.top() + pic.height() * 0.6));
                 fr.shot(&mut h);
             }
             fr.hold(&mut h, 6);
@@ -91,7 +94,7 @@ fn demos() {
         fr.hold(&mut h, 8);
     }
 
-    // Sharing: the clip menu (Post to Discord, Export for sharing), then a Discord-size export
+    // Sharing: the leading clip's menu (Post to Discord, Export for sharing), then a Discord-size export
     // running and finishing. Nothing is encoded or sent.
     {
         let f = folder.clone();
@@ -99,7 +102,9 @@ fn demos() {
         warm_up(&mut h);
         let mut fr = Frames::new(&out, "share");
         fr.hold(&mut h, 8);
-        h.query_all_by_label(&icon::MORE.to_string()).nth(1).unwrap().click();
+        h.query_all_by_label_contains("More for ").next().unwrap().hover();
+        fr.hold(&mut h, 4);
+        open_first_menu(&h);
         fr.hold(&mut h, 4);
         h.get_by_label("Post to Discord").hover();
         fr.hold(&mut h, 18);
@@ -114,7 +119,7 @@ fn demos() {
             fr.shot(&mut h);
         }
         let done = clips::copy_name(&newest, "Discord 10MB");
-        let msg = format!("Saved {} (8.6 MB).", done.file_name().unwrap().to_string_lossy());
+        let msg = format!("Saved {} (3.1 MB).", done.file_name().unwrap().to_string_lossy());
         let app = h.state_mut();
         app.exports.remove(&newest);
         app.clips_msg = Some(msg.clone());
