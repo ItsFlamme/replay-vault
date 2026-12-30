@@ -1280,6 +1280,7 @@ impl App {
         } else {
             // Still there (open in another app): it stays in the montage, picks and queue.
             if !path.exists() {
+                crate::thumbs::forget(path);
                 self.follow_clip(path, None);
             }
             self.rescan_clips();

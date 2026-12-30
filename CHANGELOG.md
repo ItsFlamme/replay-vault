@@ -2,6 +2,19 @@
 
 Notable changes in each release. The app's What's new page is built from this file.
 
+## 0.3.2
+
+### Changed
+
+- The Clips page shows its pictures right away when you reopen the window: they're kept on this PC instead of being made from the videos each time. They take at most 100 MB, and each goes when its clip is deleted, renamed or archived in the app, or after 30 days without use.
+- Clip pictures that aren't there yet are made on the graphics card for clips above 720p at 30 fps, which is quicker and takes far less of the processor. If the card can't, they're made as before.
+- Pictures of clips with unusual color settings now have the right colors.
+
+### Fixed
+
+- The Discord copies at 30 fps really have 30 frames a second. They came out at about 40 from a 60 fps clip, which could make the copy too big for its limit or take a second try. 720p and vertical copies of 120 and 144 fps clips keep to 60.
+- Copies, montages and trims that change the sound no longer fail on some clips with two or more sound tracks.
+
 ## 0.3.1
 
 ### New

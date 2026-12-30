@@ -75,6 +75,9 @@ Type: files; Name: "{app}\debug.log"
 ; Chromium (in OBS's browser, or an overlay injected into the app) leaves a debug.log in the
 ; app's folder; without this the folder stays behind with just that file in it.
 Type: files; Name: "{app}\debug.log"
+; The pictures of the clips (src\thumbs.rs), in either name the app's folder can have.
+Type: filesandordirs; Name: "{localappdata}\replay-vault\thumbs"
+Type: filesandordirs; Name: "{localappdata}\obs-instant-replay\thumbs"
 
 [Code]
 // The installed exe's path as a PowerShell single-quoted string. In one, a quote is written

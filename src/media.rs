@@ -7,10 +7,14 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::core::{GUID, HSTRING};
+use windows::core::{GUID, HSTRING, Interface};
 
 /// Media Foundation times are in 100 ns units.
 const SEC: f64 = 10_000_000.0;
@@ -104,10 +108,15 @@ pub fn probe(path: &Path) -> anyhow::Result<Probe> {
 fn probe_reader(r: &IMFSourceReader, path: &Path) -> anyhow::Result<Probe> {
     let video = unsafe { r.GetNativeMediaType(FIRST_VIDEO, 0)? };
     let size = unsafe { video.GetUINT64(&MF_MT_FRAME_SIZE)? };
-    // Pairs packed as high and low 32 bits; the frame rate as numerator over denominator.
-    let rate = unsafe { video.GetUINT64(&MF_MT_FRAME_RATE) }.ok();
-    let fps = rate.map(|p| ((p >> 32) as f64, (p & 0xffff_ffff) as f64)).filter(|&(num, den)| num > 0.0 && den > 0.0).map(|(num, den)| num / den);
-    Ok(Probe { secs: length(r)?, fps, size: ((size >> 32) as u32, size as u32), tracks: audio_streams(r, path).len() })
+    // Pairs packed as high and low 32 bits.
+    Ok(Probe { secs: length(r)?, fps: frame_rate(&video), size: ((size >> 32) as u32, size as u32), tracks: audio_streams(r, path).len() })
+}
+
+/// A video type's frames per second; None if it doesn't say.
+fn frame_rate(t: &IMFMediaType) -> Option<f64> {
+    // Numerator over denominator, packed as high and low 32 bits.
+    let rate = unsafe { t.GetUINT64(&MF_MT_FRAME_RATE) }.ok();
+    rate.map(|p| ((p >> 32) as f64, (p & 0xffff_ffff) as f64)).filter(|&(num, den)| num > 0.0 && den > 0.0).map(|(num, den)| num / den)
 }
 
 /// The frame at `at` seconds, scaled down to at most `max_w` pixels wide.
@@ -185,28 +194,267 @@ impl Rgb {
 /// `frame`, or with `exact` false the first frame decoded after seeking (the keyframe).
 fn decode_frame(path: &Path, at: f64, max_w: usize, exact: bool) -> anyhow::Result<Frame> {
     let (r, layout) = rgb_reader(path)?;
-    unsafe {
-        seek(&r, at)?;
-        // Decoding starts at the keyframe before `at`; read on until we reach it.
-        let target = (at * SEC) as i64;
-        let mut last = None;
-        for _ in 0..600 {
-            let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
-            r.ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
-            if sample.is_some() {
-                last = sample;
-                if ts >= target || !exact {
-                    break;
-                }
-            }
-            if flags & END_OF_STREAM != 0 {
+    let sample = read_to(&r, at, exact)?;
+    let (width, height) = layout.fit(max_w);
+    Ok(Frame { width, height, rgba: unsafe { layout.rgba(&sample, width, height)? } })
+}
+
+/// The decoded frame at `at` seconds, or with `exact` false the first one after seeking.
+fn read_to(r: &IMFSourceReader, at: f64, exact: bool) -> anyhow::Result<IMFSample> {
+    seek(r, at)?;
+    // Decoding starts at the keyframe before `at`; read on until we reach it.
+    let target = (at * SEC) as i64;
+    let mut last = None;
+    for _ in 0..600 {
+        let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+        unsafe { r.ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))? };
+        if sample.is_some() {
+            last = sample;
+            if ts >= target || !exact {
                 break;
             }
         }
-        let sample = last.ok_or_else(|| anyhow::anyhow!("no video frame"))?;
-        let (width, height) = layout.fit(max_w);
-        Ok(Frame { width, height, rgba: layout.rgba(&sample, width, height)? })
+        if flags & END_OF_STREAM != 0 {
+            break;
+        }
     }
+    last.ok_or_else(|| anyhow::anyhow!("no video frame"))
+}
+
+impl Frame {
+    /// Scaled down to at most `max_w` pixels wide.
+    pub fn at_most(self, max_w: usize) -> Frame {
+        if self.width <= max_w {
+            return self;
+        }
+        let (width, height) = Rgb { w: self.width, h: self.height, stride: 0 }.fit(max_w);
+        let mut rgba = vec![0; width * height * 4];
+        scale(&self.rgba, self.width * 4, 4, [0, 0, self.width, self.height], &mut rgba, width, height);
+        Frame { width, height, rgba }
+    }
+}
+
+/// The graphics card, for making stills: it decodes the frames on the way to the one wanted, and
+/// only that one is turned into RGB. Its device is made when first needed (it takes a while) and
+/// goes on `rest`. Once the card itself fails, it's left alone for as long as this lives, so there's
+/// one of these for the whole run.
+pub struct Card {
+    device: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
+    /// It failed: everything goes the way it did without it.
+    off: bool,
+    /// It made a still in this run, so its driver doesn't crash or hang on every one.
+    proven: bool,
+    /// Stills tried on it before it made one, less those `frame` couldn't make either.
+    misses: u32,
+    /// Where `thumbs::CardTry` is written.
+    dir: PathBuf,
+}
+
+/// This many videos it can't decode, and none it can: that's not the videos.
+const CARD_MISSES: u32 = 3;
+
+/// Marks an error as the graphics card's or its driver's, not the video's.
+#[derive(Debug)]
+struct CardFault;
+
+impl std::fmt::Display for CardFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the graphics card failed")
+    }
+}
+
+impl Card {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { device: None, off: false, proven: false, misses: 0, dir }
+    }
+
+    /// Whether it has a device now.
+    pub fn held(&self) -> bool {
+        self.device.is_some()
+    }
+
+    /// Lets go of the device; the next still makes a new one.
+    pub fn rest(&mut self) {
+        self.device = None;
+    }
+
+    /// `frame`, on the graphics card where that works and is quicker.
+    pub fn frame(&mut self, path: &Path, at: f64, max_w: usize) -> anyhow::Result<Frame> {
+        if self.off {
+            return frame(path, at, max_w);
+        }
+        let still = self.still(path, at, max_w).map_err(|e| {
+            // Lost (a driver update or crash), wherever it showed.
+            let lost = self.device.as_ref().is_some_and(|(device, _)| unsafe { device.GetDeviceRemovedReason() }.is_err());
+            if lost { e.context(CardFault) } else { e }
+        });
+        self.or_software(still, || frame(path, at, max_w))
+    }
+
+    /// `still`, made on the card, or what `software` makes if that failed or shows nothing. When the
+    /// card is to blame and `software` does have a picture, the card isn't used again.
+    fn or_software(&mut self, still: anyhow::Result<Frame>, software: impl FnOnce() -> anyhow::Result<Frame>) -> anyhow::Result<Frame> {
+        let fault = match still {
+            Ok(f) if !crate::thumbs::blank(&f) => return Ok(f),
+            Ok(_) => Some("its picture was blank".to_string()),
+            Err(e) => (e.is::<CardFault>() || self.misses >= CARD_MISSES).then(|| format!("{e:#}")),
+        };
+        let made = software();
+        if !made.as_ref().is_ok_and(|f| !crate::thumbs::blank(f)) {
+            self.misses = self.misses.saturating_sub(1);
+        } else if let Some(why) = fault {
+            self.off = true;
+            self.rest();
+            if !cfg!(test) {
+                crate::log::write(&format!("Clip pictures are made without the graphics card from now on: {why}"));
+            }
+        }
+        made
+    }
+
+    /// `frame` on the graphics card, or an error: a `CardFault`, or a video it isn't for or can't read.
+    fn still(&mut self, path: &Path, at: f64, max_w: usize) -> anyhow::Result<Frame> {
+        let size = card_size(&unsafe { reader(path, false)?.GetNativeMediaType(FIRST_VIDEO, 0)? })?;
+        // Until this returns (dropped last), a crash or hang is the card's.
+        let _trying = if self.proven {
+            None
+        } else {
+            let tried = crate::thumbs::CardTry::begin(&self.dir)?;
+            self.misses += 1;
+            Some(tried.ok_or_else(|| anyhow::anyhow!("the app ended twice in a row while first using it, so it's left alone until the next version").context(CardFault))?)
+        };
+        let r = self.reader(path)?;
+        let frame = unsafe {
+            r.SetStreamSelection(ALL_STREAMS, false)?;
+            r.SetStreamSelection(FIRST_VIDEO, true)?;
+            decode_to_nv12(&r, FIRST_VIDEO)?;
+            let sample = read_to(&r, at, true)?;
+            let decoded = r.GetCurrentMediaType(FIRST_VIDEO)?;
+            // The decoder can know more than the file said.
+            plain_colour(&decoded)?;
+            uncropped(&decoded, size)?;
+            let (width, height) = Rgb { w: size.0, h: size.1, stride: 0 }.fit(max_w);
+            Frame { width, height, rgba: nv12_rgba(&decoded, &sample, size, width, height).context(CardFault)? }
+        };
+        (self.proven, self.misses) = (true, 0);
+        Ok(frame)
+    }
+
+    /// `reader`, decoding on the graphics card.
+    fn reader(&mut self, path: &Path) -> anyhow::Result<IMFSourceReader> {
+        if self.device.is_none() {
+            self.device = Some(video_device().context(CardFault)?);
+        }
+        let (_, manager) = self.device.as_ref().ok_or_else(|| anyhow::anyhow!("no device"))?;
+        unsafe {
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 2)?;
+            let attrs = attrs.ok_or_else(|| anyhow::anyhow!("no attributes"))?;
+            attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager)?;
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            // The file just opened without the card, so it's not the file.
+            MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs).context(CardFault)
+        }
+    }
+}
+
+/// A device that decodes video, and what shares it with a reader.
+fn video_device() -> anyhow::Result<(ID3D11Device, IMFDXGIDeviceManager)> {
+    unsafe {
+        let mut device = None;
+        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, None)?;
+        let device = device.ok_or_else(|| anyhow::anyhow!("no device"))?;
+        // Media Foundation uses the device from its own threads.
+        let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+        let (mut token, mut manager) = (0, None);
+        MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+        let manager = manager.ok_or_else(|| anyhow::anyhow!("no device manager"))?;
+        manager.ResetDevice(&device, token)?;
+        Ok((device, manager))
+    }
+}
+
+/// The picture size of a video (its own `t`) that Card::still is for. Not one that's turned, has an odd
+/// size or is HDR: Windows' own conversion does those. Nor one with so few pixels a second (up to 720p at
+/// 30 fps) that it's as quick without the graphics card.
+fn card_size(t: &IMFMediaType) -> anyhow::Result<(usize, usize)> {
+    let get = |key: &GUID| unsafe { t.GetUINT32(key) }.unwrap_or(0) as i32;
+    let size = unsafe { t.GetUINT64(&MF_MT_FRAME_SIZE)? };
+    let (w, h) = ((size >> 32) as usize, size as u32 as usize);
+    let rate = unsafe { t.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap_or(60 << 32 | 1);
+    anyhow::ensure!((w * h) as u64 * (rate >> 32) > 1280 * 720 * 30 * (rate & 0xffff_ffff), "a small video");
+    anyhow::ensure!(w % 2 == 0 && h % 2 == 0, "an odd size");
+    anyhow::ensure!(get(&MF_MT_VIDEO_ROTATION) == 0, "a turned video");
+    plain_colour(t)?;
+    Ok((w, h))
+}
+
+/// An error if `t` is HDR or decoded to 10 bits or more.
+fn plain_colour(t: &IMFMediaType) -> anyhow::Result<()> {
+    let get = |key: &GUID| unsafe { t.GetUINT32(key) }.unwrap_or(0) as i32;
+    let hdr = [MFVideoTransFunc_2084.0, MFVideoTransFunc_HLG.0].contains(&get(&MF_MT_TRANSFER_FUNCTION)) || get(&MF_MT_VIDEO_PRIMARIES) == MFVideoPrimaries_BT2020.0;
+    anyhow::ensure!(!hdr, "an HDR video");
+    let deep = unsafe { t.GetGUID(&MF_MT_SUBTYPE) }.is_ok_and(|s| [MFVideoFormat_P010, MFVideoFormat_P016].contains(&s));
+    anyhow::ensure!(!deep, "a 10-bit video");
+    Ok(())
+}
+
+/// An error unless a `w`x`h` picture is the top left of the padded frames of type `t`.
+fn uncropped(t: &IMFMediaType, (w, h): (usize, usize)) -> anyhow::Result<()> {
+    let mut area = MFVideoArea::default();
+    let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut area).cast(), size_of::<MFVideoArea>()) };
+    if unsafe { t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, None) }.is_ok() {
+        let at = [area.OffsetX.value, area.OffsetY.value];
+        anyhow::ensure!(at == [0, 0] && (area.Area.cx as usize, area.Area.cy as usize) == (w, h), "a cropped video");
+    }
+    Ok(())
+}
+
+/// The NV12 frame in `s`, decoded on the graphics card to type `t`, its picture `w`x`h` (see `uncropped`), scaled to
+/// `ow`x`oh` as RGBA.
+unsafe fn nv12_rgba(t: &IMFMediaType, s: &IMFSample, (w, h): (usize, usize), ow: usize, oh: usize) -> anyhow::Result<Vec<u8>> {
+    let mut px = vec![0u8; ow * oh * 3];
+    let (oy, ouv) = px.split_at_mut(ow * oh);
+    unsafe {
+        anyhow::ensure!(t.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12, "not decoded to NV12");
+        let buf = s.GetBufferByIndex(0)?.cast::<IMF2DBuffer2>()?;
+        let (mut top, mut pitch, mut start, mut len) = (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
+        buf.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut top, &mut pitch, &mut start, &mut len)?;
+        // Rows of brightness, then half as many of colour, all `stride` bytes apart.
+        let (stride, len) = (pitch.max(1) as usize, len as usize);
+        let rows = len * 2 / 3 / stride;
+        let fits = top == start && w <= stride && h <= rows && stride * rows * 3 / 2 == len;
+        if fits {
+            let (y, uv) = std::slice::from_raw_parts(top, len).split_at(stride * rows);
+            scale_planes(vec![
+                Plane { src: y, stride, n: 1, crop: [0, 0, w, h], dst: oy, ow, oh },
+                Plane { src: uv, stride, n: 2, crop: [0, 0, w / 2, h / 2], dst: ouv, ow, oh },
+            ]);
+        }
+        let _ = buf.Unlock2D();
+        anyhow::ensure!(fits, "the video frames aren't laid out as expected");
+    }
+    let get = |key: &GUID| unsafe { t.GetUINT32(key) }.unwrap_or(0) as i32;
+    let sd = match get(&MF_MT_YUV_MATRIX) {
+        0 => h <= 576,
+        m => m == MFVideoTransferMatrix_BT601.0,
+    };
+    Ok(yuv_rgba(oy, ouv, sd, get(&MF_MT_VIDEO_NOMINAL_RANGE) == MFNominalRange_0_255.0))
+}
+
+/// Brightness and as many colour pairs as RGBA. `sd`: by BT.601, else BT.709. `full`: 0 to 255,
+/// else 16 to 235.
+fn yuv_rgba(luma: &[u8], chroma: &[u8], sd: bool, full: bool) -> Vec<u8> {
+    let (rv, gu, gv, bu) = if sd { (1.402, 0.344_136, 0.714_136, 1.772) } else { (1.5748, 0.187_324, 0.468_124, 1.8556) };
+    let (black, ky, kc) = if full { (0, 1.0, 1.0) } else { (16, 255.0 / 219.0, 255.0 / 224.0) };
+    // In 1/65536.
+    let [ky, rv, gu, gv, bu] = [ky, rv * kc, gu * kc, gv * kc, bu * kc].map(|v: f64| (v * 65536.0).round() as i32);
+    let c = |v: i32| (v >> 16).clamp(0, 255) as u8;
+    let px = luma.iter().zip(chroma.as_chunks::<2>().0).flat_map(|(&y, &[u, v])| {
+        let (y, u, v) = ((y as i32 - black) * ky + (1 << 15), u as i32 - 128, v as i32 - 128);
+        [c(y + rv * v), c(y - gu * u - gv * v), c(y + bu * u), 255]
+    });
+    px.collect()
 }
 
 /// Whether the video is black at every one of `spots` (seconds), looking at the keyframe at or before
@@ -650,6 +898,7 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
         let audio = audio_streams(&r, src); // in track order, which is what gains[] follows
         let mut outs = Vec::new(); // by reader stream
         let mut video = None;
+        let mut pace = None;
         let tracks = audio.len();
         let mut i = 0;
         while let Ok(t) = r.GetNativeMediaType(i, 0) {
@@ -666,6 +915,7 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
                 let o = w.AddStream(&video_type(e, true)?)?;
                 w.SetInputMediaType(o, &video_type(e, false)?, None)?;
                 video = Some(i as usize);
+                pace = Some(Pace::new(frame_rate(&t).unwrap_or(60.0), e.fps));
                 outs.push(Out::Encode(o));
             } else {
                 r.SetCurrentMediaType(i, None, &t)?;
@@ -707,9 +957,8 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
 
         // Same flow as trim: the clip starts at the first video frame (`first`), earlier samples
         // wait. Frames from before it (B-frames of the previous group) can't be shown. When
-        // encoding, frames past the frame rate wanted are dropped (`next` is when the next is due).
+        // encoding, frames past the frame rate wanted are dropped (see Pace).
         let end_t = (end * SEC) as i64;
-        let mut next = 0;
         let mut put = |m: &mut Mixer, first: i64, out: &Out, ts: i64, s: &IMFSample| -> anyhow::Result<bool> {
             match *out {
                 Out::Copy(o) if ts >= first => {
@@ -718,12 +967,10 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
                     Ok(true)
                 }
                 Out::Encode(o) if ts >= first => {
-                    let Some(e) = enc else { return Ok(false) };
-                    let step = (SEC / e.fps) as i64;
-                    if ts - m.base + step / 2 < next {
+                    let (Some(e), Some(pace)) = (enc, &mut pace) else { return Ok(false) };
+                    if !pace.keep(ts - first) {
                         return Ok(false);
                     }
-                    next = ts - m.base + step;
                     w.WriteSample(o, &reframe(&r, video as u32, s, e, ts - m.base)?)?;
                     progress(((ts - first) as f64 / (end_t - first).max(1) as f64) as f32);
                     Ok(true)
@@ -749,8 +996,11 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
             if s >= outs.len() {
                 continue;
             }
+            // A stream that's past the end is left on and its samples ignored until the others are
+            // there too: switching a decoded one off at its last sample makes the next read fail
+            // (0x80004005).
             let past_end = sample.is_some() && ts > end_t;
-            if let Some(sample) = sample.filter(|_| !past_end) {
+            if let Some(sample) = sample.filter(|_| !past_end && !done[s]) {
                 if s == video && mixer.is_none() {
                     first = ts;
                     let mut m = Mixer::new(tracks, timeline_start(&sample, ts));
@@ -765,9 +1015,6 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
                 } else {
                     held.push((s, ts, sample));
                 }
-            }
-            if past_end {
-                r.SetStreamSelection(idx, false)?;
             }
             if past_end || flags & END_OF_STREAM != 0 {
                 done[s] = true;
@@ -790,6 +1037,47 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
         w.Finalize()?;
     }
     Ok(())
+}
+
+/// Picks the frames to keep of a video at `from` frames a second to bring it down to `to`.
+struct Pace {
+    /// Time between frames, wanted and in the clip, in 100 ns units.
+    step: f64,
+    gap: f64,
+    /// When the next frame is due.
+    next: f64,
+}
+
+impl Pace {
+    fn new(from: f64, to: f64) -> Pace {
+        Pace { step: SEC / to, gap: SEC / from.max(to), next: 0.0 }
+    }
+
+    /// Whether to keep the frame at `t` (from the first one, in order).
+    fn keep(&mut self, t: i64) -> bool {
+        // The frame nearest to when one is due is up to half a frame of the clip early.
+        let t = t as f64 + self.gap / 2.0;
+        if t < self.next {
+            return false;
+        }
+        if self.gap < self.step {
+            // Due times stay a step apart, whichever frames were nearest, so the rate comes out right.
+            while self.next <= t {
+                self.next += self.step;
+            }
+        } else {
+            // No faster than wanted: only a frame much too close to the last one is dropped.
+            self.next = t + self.step / 2.0;
+        }
+        true
+    }
+}
+
+/// `fps` brought down to about `most`: to an even share for the TV rates (29.97 from 59.94), so frames
+/// stay evenly spaced. A 60 fps clip with frames missing averages less than 60 and still comes down to 30.
+fn cap_fps(fps: f64, most: f64) -> f64 {
+    let share = fps / (fps / most).round().max(1.0);
+    if (share * 1.001 / most - 1.0).abs() < 0.0002 { share } else { fps.min(most) }
 }
 
 /// A copy made for sharing (export).
@@ -851,7 +1139,7 @@ fn plan(share: Share, w: u32, h: u32, fps: f64, secs: f64) -> anyhow::Result<Enc
         Share::Vertical => (even(w as f64), even(w as f64 * 16.0 / 9.0)),
         _ => (even(w as f64), even(h as f64)),
     };
-    let mut fps = fps.min(60.0);
+    let mut fps = cap_fps(fps, 60.0);
     let (height, kbps) = match share.limit_mb() {
         Some(mb) => {
             let budget = mb as f64 * 8000.0 * 0.9; // kilobits
@@ -860,7 +1148,7 @@ fn plan(share: Share, w: u32, h: u32, fps: f64, secs: f64) -> anyhow::Result<Enc
             let other = if mb == 10 { ", or pick 50 MB" } else { "" };
             anyhow::ensure!(kbps >= MIN_KBPS, "This clip is too long to look OK at {mb} MB. Trim it to under {longest:.0} s first{other}.");
             if kbps < 1500.0 {
-                fps = fps.min(30.0);
+                fps = cap_fps(fps, 30.0);
             }
             (if kbps < 1500.0 { 480 } else if kbps < 3000.0 { 720 } else { 1080 }, kbps)
         }
@@ -1181,17 +1469,14 @@ fn join_as(parts: &[Part], lens: &[f64], dst: &Path, e: &Encode, fades: bool, mu
                         fill(&mut k, upto, &mut l)?;
                         last = Some(if l.0 == s { l } else { (s, None) });
                     }
+                    // Finished streams are left on, as in remix.
                     if k == n || eos {
                         video_on = false;
-                        r.SetStreamSelection(video, false)?;
                     }
                 } else if let Some(t) = audio.iter().position(|&a| a == idx) {
                     match sample {
                         Some(s) if ts <= end_t => mixer.push(t, ts, &floats(&s)?),
-                        Some(_) => {
-                            ended[t] = true;
-                            r.SetStreamSelection(idx, false)?;
-                        }
+                        Some(_) => ended[t] = true,
                         None => {}
                     }
                     if ended[t] || eos {
@@ -2173,6 +2458,123 @@ pub(crate) mod tests {
         }
     }
 
+    /// The times of a clip's video frames, in seconds.
+    fn frame_times(path: &Path) -> Vec<f64> {
+        let r = reader(path, false).unwrap();
+        let mut times = Vec::new();
+        loop {
+            let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+            unsafe { r.ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).unwrap() };
+            if sample.is_some() {
+                times.push(ts as f64 / SEC);
+            }
+            if flags & END_OF_STREAM != 0 {
+                times.sort_by(f64::total_cmp); // stored in decoding order
+                return times;
+            }
+        }
+    }
+
+    /// 10 minutes at the usual frame rates (59.94 times rounded as in a file) brought down for a
+    /// share copy: the right number of frames, evenly spaced when the rates divide.
+    #[test]
+    fn frame_rates_come_down_evenly() {
+        let ntsc = 60_000.0 / 1001.0;
+        assert_eq!([30.0, 60.0, 120.0, 144.0].map(|f| cap_fps(f, 30.0)), [30.0; 4]);
+        assert_eq!([30.0, 60.0, 120.0, 144.0].map(|f| cap_fps(f, 60.0)), [30.0, 60.0, 60.0, 60.0]);
+        assert_eq!((cap_fps(ntsc, 60.0), cap_fps(ntsc, 30.0), cap_fps(24.0, 30.0)), (ntsc, ntsc / 2.0, 24.0));
+        assert_eq!(cap_fps(59.6, 30.0), 30.0);
+        for from in [30.0, ntsc, 60.0, ntsc * 2.0, 120.0, 144.0] {
+            for to in [30.0, 60.0].map(|most| cap_fps(from, most)) {
+                let mut pace = Pace::new(from, to);
+                let kept: Vec<u32> = (0..(600.0 * from) as u32).filter(|&i| pace.keep((i as f64 * SEC / from).round() as i64)).collect();
+                assert!((kept.len() as f64 - 600.0 * to).abs() <= 1.0, "{} frames from {from} to {to} fps", kept.len());
+                let gaps = kept.windows(2).map(|w| w[1] - w[0]);
+                let (least, most) = (gaps.clone().min().unwrap(), gaps.max().unwrap());
+                assert!(most - least <= (from == 144.0) as u32, "{least} to {most} frames apart from {from} to {to} fps");
+            }
+        }
+        // A 60 fps clip with frames missing averages less, and none of the rest are dropped.
+        let mut pace = Pace::new(57.0, 57.0);
+        assert!((0..600).filter(|i| i % 20 != 7).all(|i| pace.keep((i as f64 * SEC / 60.0) as i64)));
+    }
+
+    /// A copy at 30 fps has 30 frames a second, evenly spaced, and is as long as the clip.
+    #[test]
+    fn a_30_fps_copy_is_30_fps() {
+        for fps in [30, 60, 120, 144] {
+            let (src, dst) = (std::env::temp_dir().join(format!("rv-pace-{fps}.mp4")), std::env::temp_dir().join(format!("rv-pace-{fps}-30.mp4")));
+            synth(&src, 3, [60, 120, 200], true, fps);
+            let e = Encode { fps: 30.0, hw: false, ..same_size((640, 360), None) };
+            remix(&src, &dst, 0.0, 3.0, &[1.0], Some(&e), &|_| {}, &|| false).unwrap();
+            let times = frame_times(&dst);
+            assert!((89..=91).contains(&times.len()), "{} frames in 3 s from {fps} fps", times.len());
+            // As even as the clip's own frames allow.
+            let off = times.windows(2).map(|w| (w[1] - w[0] - 1.0 / 30.0).abs()).fold(0.0, f64::max);
+            assert!(off < if fps == 144 { 1.0 / 144.0 } else { 0.001 }, "{off} s off from {fps} fps");
+            assert!((duration(&dst).unwrap() - 3.0).abs() < 0.1);
+            for f in [&src, &dst] {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+    }
+
+    /// A cut or a montage part that ends inside the very last sound of a clip with several tracks.
+    /// Media Foundation failed with 0x80004005 there when a track was switched off at its last
+    /// sample.
+    #[test]
+    fn ends_inside_the_last_sound() {
+        let src = tone_clip("rv-last-sound.mp4");
+        let dst = std::env::temp_dir().join("rv-last-sound-cut.mp4");
+        let r = reader(&src, false).unwrap();
+        let track = audio_streams(&r, &src)[0];
+        let mut last = 0;
+        unsafe {
+            r.SetStreamSelection(ALL_STREAMS, false).unwrap();
+            r.SetStreamSelection(track, true).unwrap();
+            decode_to_float(&r, track).unwrap();
+            loop {
+                let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+                r.ReadSample(track, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).unwrap();
+                if sample.is_some() {
+                    last = ts;
+                }
+                if flags & END_OF_STREAM != 0 {
+                    break;
+                }
+            }
+        }
+        drop(r);
+        let end = last as f64 / SEC - 0.001;
+        let mut failed = Vec::new();
+        for (what, made) in [
+            ("trim", trim(&src, &dst, 5.0, end, &|| false)),
+            ("trim_mixed", trim_mixed(&src, &dst, 5.0, end, &[1.0; 3], &|| false)),
+            ("re-encoded", reencode_cut(&src, &dst, 5.0, end, &|| false)),
+            ("join", join(&[part(&src, 6.0, end), part(&src, 6.0, end)], &dst, false, None, &|_| {}, &|| false)),
+        ] {
+            if let Err(e) = made {
+                failed.push(format!("{what}: {e:#}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!((duration(&dst).unwrap() - 2.0 * (end - 6.0)).abs() < 0.1);
+        for f in [&src, &dst] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// One share copy of a clip of your own, for looking at with ffprobe.
+    #[test]
+    #[ignore = "needs a clip (RV_SRC), where the copy goes (RV_DST) and which (RV_SHARE, a Share label)"]
+    fn exports_one_file() {
+        let var = |k| std::env::var(k).unwrap();
+        let share = [Share::Discord10, Share::Discord50, Share::P720, Share::Vertical].into_iter().find(|s| s.label() == var("RV_SHARE")).unwrap();
+        let took = std::time::Instant::now();
+        export(Path::new(&var("RV_SRC")), Path::new(&var("RV_DST")), share, &|_| {}, &|| false).unwrap();
+        eprintln!("{share:?} in {:.1} s", took.elapsed().as_secs_f64());
+    }
+
     /// Each share preset on ~10 s of a real clip (a trimmed temp copy).
     #[test]
     #[ignore = "slow, and needs real clips (RV_CLIPS_DIR): encodes every share preset at full size"]
@@ -2314,6 +2716,188 @@ pub(crate) mod tests {
         assert!((19..=21).contains(&frames), "{frames} frames for 20 in the clip");
         for f in [&src, &dst] {
             let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// A 1080p clip whose frames each have a white block in another place, 3 s at 30 fps, over a
+    /// scene with colour.
+    fn hd_clip(dst: &Path) {
+        synth_scene(dst, (1920, 1080), 3, 30, false, &|f, x, y| {
+            let block = (x / 120, y / 180) == (f % 16, f / 16);
+            (if block { 235 } else { 40 + (x / 16) as u8 }, if x < 960 { 100 } else { 150 })
+        });
+    }
+
+    /// A Card with a folder of its own.
+    fn test_card() -> (PathBuf, Card) {
+        let dir = std::env::temp_dir().join(format!("rv-card-{}", crate::config::random_hex()));
+        (dir.clone(), Card::new(dir))
+    }
+
+    /// The most any colour of any pixel differs, and the mean.
+    fn differ(a: &Frame, b: &Frame) -> (u8, f64) {
+        assert_eq!((a.width, a.height, a.rgba.len()), (b.width, b.height, b.rgba.len()));
+        let d = || a.rgba.iter().zip(&b.rgba).map(|(a, b)| a.abs_diff(*b));
+        (d().max().unwrap(), d().map(f64::from).sum::<f64>() / a.rgba.len() as f64)
+    }
+
+    /// A still made on the graphics card is the same frame as Windows' own conversion gives, at the
+    /// same size and in the same colours, the first, a middle and the last one. Another frame has its block
+    /// elsewhere, which differs by far more. Skipped on a PC with no such card.
+    #[test]
+    fn card_stills_match() {
+        init().unwrap();
+        if let Err(e) = video_device() {
+            // Straight to stderr: the test runner hides what a passing test prints.
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("card_stills_match SKIPPED, no video device: {e:#}\n").as_bytes());
+            return;
+        }
+        let src = std::env::temp_dir().join(format!("rv-card-{}.mp4", crate::config::random_hex()));
+        hd_clip(&src);
+        let (dir, mut card) = test_card();
+        let next = differ(&frame(&src, 30.5 / 30.0, 480).unwrap(), &frame(&src, 31.5 / 30.0, 480).unwrap());
+        assert!(next.0 > 60, "the next frame differs by only {next:?}");
+        for (at, w) in [(30.5 / 30.0, 480), (0.0, 640), (1.0, 640), (45.5 / 30.0, 1920), (2.9, 333)] {
+            let d = differ(&card.frame(&src, at, w).unwrap(), &frame(&src, at, w).unwrap());
+            eprintln!("{at} s, {w} wide: {d:?}");
+            assert!(d.1 < 1.5 && d.1 < next.1, "{at} s, {w} wide: {d:?}, the next frame {next:?}");
+        }
+        assert!(card.held() && card.proven && !card.off);
+        card.still(&src, 1.0, 480).expect("a plain 1080p clip is made on the card");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing left of the first try");
+        // It worked after a few clips it couldn't do: those don't count when the next one is small.
+        let mut card = Card { misses: CARD_MISSES - 1, ..Card::new(dir.clone()) };
+        card.frame(&src, 1.0, 480).unwrap();
+        let small = src.with_extension("small.mp4");
+        synth(&small, 1, [200, 40, 40], false, 30);
+        card.frame(&small, 0.5, 160).unwrap();
+        assert!(card.proven && !card.off);
+        let _ = std::fs::remove_file(&small);
+        let _ = std::fs::remove_file(&src);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Whatever the card can't do, `frame` does: a small clip, one its device fails on (it isn't asked
+    /// again once nothing worked on it); and a file that's no video is an error, as before. Neither of the others counts
+    /// against the card.
+    #[test]
+    fn card_falls_back() {
+        let src = std::env::temp_dir().join(format!("rv-card-back-{}.mp4", crate::config::random_hex()));
+        synth(&src, 1, [200, 40, 40], false, 30);
+        let (dir, mut card) = test_card();
+        assert!(card.still(&src, 0.5, 160).is_err() && !card.held(), "a small one: no device is made");
+        assert_eq!(differ(&card.frame(&src, 0.5, 160).unwrap(), &frame(&src, 0.5, 160).unwrap()), (0, 0.0));
+        hd_clip(&src);
+        if let Ok((device, _)) = video_device() {
+            // A manager that was never given its device.
+            let (mut token, mut manager) = (0, None);
+            unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager).unwrap() };
+            let mut card = Card { device: Some((device, manager.unwrap())), ..Card::new(dir.clone()) };
+            assert!(card.still(&src, 1.0, 160).is_err() && !card.off);
+            for miss in 2..=CARD_MISSES + 1 {
+                assert_eq!(differ(&card.frame(&src, 1.0, 160).unwrap(), &frame(&src, 1.0, 160).unwrap()), (0, 0.0));
+                assert_eq!((card.off, card.held()), (miss >= CARD_MISSES, miss < CARD_MISSES), "left alone, with no new device");
+            }
+        }
+        std::fs::write(&src, b"not a video").unwrap();
+        assert!(card.frame(&src, 1.0, 160).is_err());
+        std::fs::remove_file(&src).unwrap();
+        assert!(card.frame(&src, 1.0, 160).is_err());
+        assert!(!card.off, "one file's trouble");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What counts against the card: its own failures and blank pictures, when the clip does have a
+    /// picture. Not a clip that's black, or one that can't be made either way.
+    #[test]
+    fn card_is_left_alone_once_it_fails() {
+        let red = || Ok(Frame { width: 2, height: 1, rgba: vec![0, 0, 0, 255, 200, 0, 0, 255] });
+        let black = || Ok(Frame { width: 2, height: 1, rgba: [0, 0, 0, 255].repeat(2) });
+        let broken = || Err(anyhow::anyhow!("damaged"));
+        // A frame that isn't laid out as expected: one in plain memory, not in a 2D buffer.
+        let layout = || unsafe {
+            init().unwrap();
+            let (t, s) = (MFCreateMediaType().unwrap(), MFCreateSample().unwrap());
+            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).unwrap();
+            s.AddBuffer(&MFCreateMemoryBuffer(64).unwrap()).unwrap();
+            nv12_rgba(&t, &s, (2, 2), 2, 2).context(CardFault).map(|rgba| Frame { width: 2, height: 2, rgba })
+        };
+        let after = |still: anyhow::Result<Frame>, software: &dyn Fn() -> anyhow::Result<Frame>| {
+            let mut card = Card::new(PathBuf::new());
+            let made = card.or_software(still, software).ok().map(|f| f.rgba[4]);
+            (made, card.off)
+        };
+        assert_eq!(after(red(), &|| panic!("not needed")), (Some(200), false));
+        assert_eq!(after(layout(), &red), (Some(200), true), "layout");
+        assert_eq!(after(black(), &red), (Some(200), true), "blank");
+        assert_eq!(after(black(), &black), (Some(0), false), "a black clip");
+        assert_eq!(after(layout(), &black), (Some(0), false));
+        assert_eq!(after(broken(), &red), (Some(200), false), "the file's trouble");
+        assert_eq!(after(layout(), &broken), (None, false));
+    }
+
+    /// A card the app ended with twice isn't tried: no device is made, and the picture still is.
+    #[test]
+    fn card_that_ends_the_app_is_not_tried() {
+        let (dir, mut card) = test_card();
+        let src = std::env::temp_dir().join(format!("rv-card-twice-{}.mp4", crate::config::random_hex()));
+        hd_clip(&src);
+        for _ in 0..2 {
+            crate::thumbs::CardTry::begin(&dir).unwrap().unwrap().cut_short();
+        }
+        assert_eq!(differ(&card.frame(&src, 1.0, 160).unwrap(), &frame(&src, 1.0, 160).unwrap()), (0, 0.0));
+        assert!(card.off && !card.held());
+        let _ = std::fs::remove_file(&src);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Which videos the card is for.
+    #[test]
+    fn card_takes_plain_video() {
+        init().unwrap();
+        let video = |w: u64, h: u64, more: &[(GUID, i32)]| unsafe {
+            let t = MFCreateMediaType().unwrap();
+            t.SetUINT64(&MF_MT_FRAME_SIZE, w << 32 | h).unwrap();
+            for (key, v) in more {
+                t.SetUINT32(key, *v as u32).unwrap();
+            }
+            card_size(&t).ok()
+        };
+        assert_eq!(video(1920, 1080, &[]), Some((1920, 1080)));
+        assert_eq!(video(1080, 1920, &[(MF_MT_VIDEO_ROTATION, 0), (MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0)]), Some((1080, 1920)));
+        assert_eq!(video(1280, 720, &[]), Some((1280, 720)), "at 60 fps, as it doesn't say");
+        assert_eq!(video(640, 360, &[]), None, "small");
+        assert_eq!(video(1921, 1080, &[]), None, "odd");
+        assert_eq!(video(1920, 1080, &[(MF_MT_VIDEO_ROTATION, 90)]), None, "turned");
+        for more in [(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0), (MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_HLG.0), (MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0)] {
+            assert_eq!(video(3840, 2160, &[more]), None, "HDR");
+        }
+        for (format, plain) in [(MFVideoFormat_NV12, true), (MFVideoFormat_P010, false)] {
+            let t = unsafe { MFCreateMediaType() }.unwrap();
+            unsafe { t.SetGUID(&MF_MT_SUBTYPE, &format) }.unwrap();
+            assert_eq!(plain_colour(&t).is_ok(), plain, "10-bit");
+        }
+        let t = unsafe { MFCreateMediaType() }.unwrap();
+        assert!(uncropped(&t, (1920, 1088)).is_ok(), "it doesn't say");
+        let mut area = MFVideoArea::default();
+        (area.Area.cx, area.Area.cy) = (1920, 1080);
+        unsafe { t.SetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, std::slice::from_raw_parts((&raw const area).cast(), size_of::<MFVideoArea>())) }.unwrap();
+        assert!(uncropped(&t, (1920, 1080)).is_ok() && uncropped(&t, (1920, 1088)).is_err(), "cropped");
+    }
+
+    /// White, black and red as BT.601 and BT.709 write them, in either range.
+    #[test]
+    fn colours_by_matrix_and_range() {
+        let one = |yuv: [u8; 3], sd, full| yuv_rgba(&yuv[..1], &yuv[1..], sd, full);
+        for sd in [true, false] {
+            assert_eq!(one([235, 128, 128], sd, false), [255, 255, 255, 255]);
+            assert_eq!(one([16, 128, 128], sd, false), [0, 0, 0, 255]);
+            assert_eq!(one([255, 128, 128], sd, true), [255, 255, 255, 255]);
+            assert_eq!(one([16, 128, 128], sd, true), [16, 16, 16, 255]);
+        }
+        for (yuv, sd, full) in [([81, 90, 240], true, false), ([63, 102, 240], false, false), ([76, 85, 255], true, true), ([54, 99, 255], false, true)] {
+            let px = one(yuv, sd, full);
+            assert!(px[0] >= 252 && px[1] <= 3 && px[2] <= 3, "{yuv:?} {sd} {full}: {px:?}");
         }
     }
 

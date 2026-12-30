@@ -1119,7 +1119,7 @@ mod tests {
     #[test]
     fn tests_stay_out_of_the_real_folders() {
         let temp = std::env::temp_dir();
-        for p in [dir(), path(), crate::log::path(), crate::covers::dir(), crate::obs_install::base(), Config::default().folder.into(), crate::testing::own_file("filed.json")] {
+        for p in [dir(), path(), crate::log::path(), crate::covers::dir(), crate::thumbs::dir(), crate::obs_install::base(), Config::default().folder.into(), crate::testing::own_file("filed.json")] {
             assert!(p.starts_with(&temp), "{} is this PC's own", p.display());
         }
         fn asks(at: &std::path::Path, src: &std::path::Path, out: &mut Vec<String>) {

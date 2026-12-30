@@ -403,9 +403,10 @@ fn copy_then_remove(path: &Path, dest: &Path) -> std::io::Result<()> {
 /// link stays, to be deleted. `renamed`: the user just renamed it to `new`, a name no file had (see
 /// `carry`). `quick` doesn't wait for a held file: for the window, and for the archive and cleanup
 /// threads, as the window would wait for them meanwhile. It's saved again later (`save_waiting`).
-/// False if the stars, tags or notes couldn't be saved yet.
+/// Its picture on disk goes. False if the stars, tags or notes couldn't be saved yet.
 pub fn moved(old: &Path, new: Option<&Path>, renamed: bool, quick: bool) -> bool {
     let saved = book().moved(old, new, renamed, quick);
+    crate::thumbs::forget(old);
     if let Some(new) = new {
         crate::upload::renamed(old, new, quick);
     }
@@ -2350,6 +2351,9 @@ pub struct Previews {
 
 type PreviewKey = (PathBuf, u32);
 
+/// How long the graphics card is held (`media::Card`) after the last preview.
+const CARD_KEPT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The previews asked for, being made and made, shared with the thread making them.
 #[derive(Default)]
 struct Queue {
@@ -2360,6 +2364,8 @@ struct Queue {
     /// The newest frame of the window that asked for any; how many requests have been made.
     frame: u64,
     asked: u64,
+    /// The window was hidden: the graphics card is let go.
+    rest: bool,
     /// Previews was dropped: the thread ends.
     closed: bool,
 }
@@ -2410,24 +2416,53 @@ impl Previews {
         let shared = queue.clone();
         std::thread::spawn(move || {
             let (lock, wake) = &*shared;
+            let (mut card, mut thumbs) = (media::Card::new(crate::thumbs::dir()), crate::thumbs::Thumbs::new());
             loop {
-                let (key, want) = {
+                let next = {
                     let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if q.closed {
                             return;
                         }
                         if let Some(next) = q.next() {
-                            break next;
+                            break Some(next);
                         }
-                        q = wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        if std::mem::take(&mut q.rest) {
+                            break None;
+                        }
+                        // With nothing more to make, the card isn't held for long either.
+                        if card.held() {
+                            let (back, wait) = wake.wait_timeout(q, CARD_KEPT).unwrap_or_else(|e| e.into_inner());
+                            q = back;
+                            q.rest |= wait.timed_out();
+                        } else {
+                            q = wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
                     }
                 };
+                // Not under the lock, which the window waits for.
+                let Some((key, want)) = next else {
+                    card.rest();
+                    thumbs.tidy();
+                    continue;
+                };
+                // Only thumbnails are kept on disk, not the frames seen while scrubbing.
+                let keep = key.1 == 10 && !want.quick;
+                if let Some(p) = keep.then(|| thumbs.load(&key.0, want.width)).flatten() {
+                    lock.lock().unwrap_or_else(|e| e.into_inner()).finish(key, p);
+                    repaint();
+                    continue;
+                }
+                let made_of = crate::thumbs::stamp(&key.0);
                 let secs = media::duration(&key.0).ok();
                 // Never past the end (a short clip asked for its 1 s frame).
                 let at = (key.1 as f64 / 10.0).min(secs.unwrap_or(0.0) - 0.1).max(0.0);
-                let frame = if want.quick { media::keyframe(&key.0, at, want.width) } else { media::frame(&key.0, at, want.width) }.ok();
-                lock.lock().unwrap_or_else(|e| e.into_inner()).finish(key, Preview { frame, secs, width: want.width });
+                let frame = if want.quick { media::keyframe(&key.0, at, want.width) } else { card.frame(&key.0, at, want.width) }.ok();
+                let made = Preview { frame, secs, width: want.width };
+                if keep && let Some(made_of) = made_of {
+                    thumbs.store(&key.0, made_of, &made);
+                }
+                lock.lock().unwrap_or_else(|e| e.into_inner()).finish(key, made);
                 repaint();
             }
         });
@@ -2463,9 +2498,12 @@ impl Previews {
         None
     }
 
-    /// Drops everything made so far; previews are made again when next asked for.
+    /// Drops everything made so far, and lets go of the graphics card; previews are made again when
+    /// next asked for.
     pub fn forget(&mut self) {
         self.retain(|_| false);
+        self.queue().rest = true;
+        self.queue.1.notify_one();
     }
 
     /// Forgets the previews whose time in tenths `keep` says no to; they're made again when next
@@ -2700,6 +2738,41 @@ mod tests {
         assert_eq!(p.queue().done.len(), 1);
         assert!(p.get(&path, 1.0, 160, false, 1).is_some());
         assert!(p.get(&path, 5.0, 160, true, 1).is_none(), "asked for again, not answered from memory");
+    }
+
+    /// A thumbnail is on disk after it's made, and comes from there once the window was hidden: the
+    /// clip's video isn't looked at (here it's made unreadable, its size and time as before). A
+    /// scrubbing frame isn't kept.
+    #[test]
+    fn previews_come_back_from_disk() {
+        let dir = std::env::temp_dir().join(format!("instant-replay-kept-{}", crate::config::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("a.mp4");
+        media::tests::synth_clip(&clip, 3, [200, 60, 70]);
+        let mut p = Previews::new(|| {});
+        let mut made = |at: f64, quick: bool| {
+            loop {
+                if let Some(made) = p.get(&clip, at, 160, quick, 1) {
+                    p.forget();
+                    return made;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let (first, scrub) = (made(1.0, false), made(2.0, true));
+        assert!(first.frame.is_some() && scrub.frame.is_some());
+        let m = std::fs::metadata(&clip).unwrap();
+        std::fs::write(&clip, vec![0; m.len() as usize]).unwrap();
+        std::fs::File::options().write(true).open(&clip).unwrap().set_modified(m.modified().unwrap()).unwrap();
+        let again = made(1.0, false);
+        assert_eq!(again.secs, first.secs);
+        let (a, b) = (again.frame.unwrap(), first.frame.unwrap());
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        assert!(a.rgba.iter().zip(&b.rgba).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>() / (a.rgba.len() as u64) < 4);
+        assert!(made(2.0, true).frame.is_none(), "a scrubbing frame was kept");
+        crate::thumbs::forget(&clip);
+        assert!(made(1.0, false).frame.is_none(), "forgotten");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The newest request is made first; one not asked for again in the last two frames is

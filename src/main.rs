@@ -30,6 +30,7 @@ mod session;
 mod sleep;
 mod startup;
 mod support;
+mod thumbs;
 mod tidy;
 mod player;
 mod toast;
@@ -1044,8 +1045,8 @@ impl App {
     }
 
     /// The window is in the tray or minimized: a playing clip pauses, the clip thumbnails' GPU
-    /// memory goes, and the app's idle memory goes back to Windows. One step a pass, and nothing
-    /// more is asked for once it's done.
+    /// memory goes, as does the device they're made with, and the app's idle memory goes back to
+    /// Windows. One step a pass, and nothing more is asked for once it's done.
     fn slim_down(&mut self, ctx: &egui::Context) {
         match self.slim {
             Slim::Visible => {
@@ -1966,6 +1967,10 @@ impl App {
         }
         if let Err(e) = obs_install::remove_firewall_rule() {
             problems.push(format!("Firewall rule: {e:#}"));
+        }
+        // Before the install folder, which only goes if it's empty by then.
+        if let Err(e) = thumbs::clear() {
+            problems.push(format!("Clip pictures at {}: {e}", thumbs::dir().display()));
         }
         problems.extend(obs_install::recycle_install_root().into_iter().map(|p| format!("Private OBS: {p}")));
         if let Err(e) = clips::recycle(&config::dir()) {

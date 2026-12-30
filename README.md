@@ -103,11 +103,11 @@ Replay Vault has no accounts, tracking or analytics. It connects to the internet
 - check GitHub once a day for a newer version of Replay Vault (can be turned off), and download it only when you click Update now
 - send feedback, upload a share link or post to Discord, and only when you use those features
 
-Clips, settings and logs stay on your PC: clips in `Videos\Replay Vault Clips` and the private OBS copy in `%LOCALAPPDATA%\replay-vault` by default (setup can put both on another drive), settings and logs in `%APPDATA%\replay-vault`.
+Clips, settings and logs stay on your PC: clips in `Videos\Replay Vault Clips` and the private OBS copy in `%LOCALAPPDATA%\replay-vault` by default (setup can put both on another drive), settings and logs in `%APPDATA%\replay-vault`. Small pictures of your clips (at most 100 MB) are kept in `%LOCALAPPDATA%\replay-vault\thumbs`, so the Clips page opens at once; each goes when its clip is deleted, renamed or archived in the app, or after 30 days without use.
 
 ## Uninstall
 
-Use **General > Backup > Remove from this PC** in the app. It undoes the changes the app made (startup entry and its Task Manager setting, firewall rule, GPU preference and any Windows settings you turned off), moves the private OBS copy and the app's settings to the Recycle Bin, then uninstalls the app and its shortcuts. Your clips are kept.
+Use **General > Backup > Remove from this PC** in the app. It undoes the changes the app made (startup entry and its Task Manager setting, firewall rule, GPU preference and any Windows settings you turned off), moves the private OBS copy and the app's settings to the Recycle Bin, deletes the kept pictures of your clips, then uninstalls the app and its shortcuts. Your clips are kept.
 
 ## Building from source
 
