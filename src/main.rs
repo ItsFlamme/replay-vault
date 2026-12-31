@@ -5117,7 +5117,10 @@ mod tests {
     /// A folder of made-up clips (nothing in them plays), each `(name, hours ago)`, and the default
     /// look on the Clips page with them.
     fn gallery_app(folder: &str, clips: &[(&str, u64)], size: [f32; 2], setup: impl FnOnce(&mut App, &std::path::Path)) -> (egui_kittest::Harness<'static, App>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(folder);
+        // One of its own each time: the last one's threads can still have its clips open.
+        static NTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let nth = NTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{folder}-{nth}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (name, hours) in clips {

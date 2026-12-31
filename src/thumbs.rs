@@ -77,24 +77,25 @@ pub fn clear() -> std::io::Result<()> {
     clear_in(&dir())
 }
 
-/// The graphics card's first picture of a run being made. Its file is there until this is dropped, so
-/// one left behind says the app ended meanwhile: the driver crashed it, or hung until it was closed.
+/// The graphics card's first picture of a run being made, or its first re-encoded copy (`media::gpu`). Its file
+/// is there until this is dropped, so one left behind says the app ended meanwhile: the driver crashed it,
+/// or hung until it was closed.
 pub struct CardTry {
     file: std::fs::File,
     path: PathBuf,
 }
 
 impl CardTry {
-    /// None if `CARD_TRIES` runs of this version in a row ended during theirs. An error while another
-    /// copy of the app is at its own, or if the file can't be written.
-    pub fn begin(dir: &Path) -> std::io::Result<Option<Self>> {
+    /// None if `CARD_TRIES` runs of this version in a row ended during theirs, by its file `name`. An error
+    /// while another copy of the app is at its own, or if the file can't be written.
+    pub fn begin(dir: &Path, name: &str) -> std::io::Result<Option<Self>> {
         const FILE_SHARE_DELETE: u32 = 4;
         let cleared = CLEARED.lock().unwrap_or_else(|e| e.into_inner());
         if *cleared {
             return Err(std::io::ErrorKind::NotFound.into());
         }
         std::fs::create_dir_all(dir)?;
-        let path = dir.join("card.try");
+        let path = dir.join(name);
         // Held open with no reading or writing by others, so only one copy at a time is past here.
         let mut file = std::fs::File::options().read(true).write(true).create(true).truncate(false).share_mode(FILE_SHARE_DELETE).open(&path)?;
         let mut was = Vec::new();
@@ -420,7 +421,7 @@ mod tests {
     #[test]
     fn a_card_that_ends_the_app_twice_is_left_alone() {
         let (dir, _, t) = rig(CAP);
-        let begin = || CardTry::begin(&t.dir);
+        let begin = || CardTry::begin(&t.dir, "card.try");
         begin().unwrap().unwrap().cut_short();
         let held = begin().unwrap().unwrap();
         assert!(begin().is_err(), "another copy is at it");

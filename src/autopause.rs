@@ -30,7 +30,7 @@ const GRACE: Duration = Duration::from_secs(120);
 const TICK: Duration = Duration::from_secs(5);
 
 /// Looks every few seconds; `replay_on` says whether the buffer is running now, `saved` the settings.
-/// Also shows the popup that replay is off (`remind`).
+/// Also shows the popup that replay is off (`remind`), and remembers the games it saw for `game_open`.
 pub fn start(cmds: Sender<Cmd>, replay_on: &'static AtomicBool, saved: impl Fn() -> Config + Send + 'static) {
     std::thread::spawn(move || {
         let mut no_game_since: Option<Instant> = None;
@@ -42,8 +42,13 @@ pub fn start(cmds: Sender<Cmd>, replay_on: &'static AtomicBool, saved: impl Fn()
                 *LAST_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = title.clone();
             }
             let cfg = saved();
+            let folder = Path::new(&cfg.folder);
+            let game = front.filter(|(window, _)| played(*window, folder));
+            if let Some((window, title)) = &game {
+                saw(&mut GAMES.lock().unwrap_or_else(|e| e.into_inner()), window.0 as isize, known_game(folder).then(|| crate::clips::folder_name_from_title(title)));
+            }
             if cfg.replay_off_popup {
-                remind_of_off(&mut reminder, &cfg, front);
+                remind_of_off(&mut reminder, &cfg, game);
             }
             let enabled = ENABLED.load(Ordering::Relaxed);
             let game = enabled && in_front(Path::new(&cfg.folder), true);
@@ -63,17 +68,64 @@ pub fn start(cmds: Sender<Cmd>, replay_on: &'static AtomicBool, saved: impl Fn()
 /// taskbar in front, so the game is the one before it.
 static LAST_WINDOW: Mutex<String> = Mutex::new(String::new());
 
-/// One look for the popup that replay is off, with the window in `front`. That window has to look like
-/// a game itself: Windows also says "full screen" of a game on another monitor.
-fn remind_of_off(reminder: &mut remind::Reminder, cfg: &Config, front: Option<(HWND, String)>) {
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetForegroundWindow, GetWindowLongW, IsWindow};
+/// Whether `window`, the one in front, is a game being played. It has to look like one itself: Windows
+/// also says "full screen" of a game on another monitor.
+fn played(window: HWND, folder: &Path) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // With the app itself over it, the game isn't being played.
-    let folder = Path::new(&cfg.folder);
-    let looks_it = |window| known_game(folder) || (window_is_game(folder, false) && !is_maximized_app(unsafe { GetWindowLongW(window, GWL_STYLE) } as u32));
-    let game = front.filter(|(window, _)| unsafe { GetForegroundWindow() } == *window && looks_it(*window));
+    let front = unsafe { GetForegroundWindow() } == window;
+    front && (known_game(folder) || (window_is_game(folder, false) && !is_maximized_app(style(window))))
+}
+
+/// Windows that were in front as a game, and the name of those that count by it (`known_game`).
+static GAMES: Mutex<Games> = Mutex::new(Vec::new());
+type Games = Vec<(isize, Option<String>)>;
+
+fn saw(games: &mut Games, window: isize, name: Option<String>) {
+    games.retain(|(w, _)| *w != window && is_open(*w));
+    games.push((window, name));
+}
+
+/// Whether a game that was in front is still there, also behind this app: not closed, hidden or minimized, and
+/// still as big as its monitor or named as it was. A browser that's done showing a video full screen isn't one.
+pub fn game_open() -> bool {
+    let games = GAMES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    any_open(&games, shown)
+}
+
+/// False for a window that's only hidden, as by a launcher closed to the tray.
+fn shown(window: HWND) -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) }.as_bool()
+}
+
+fn any_open(games: &Games, shown: fn(HWND) -> bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    games.iter().any(|(window, name)| {
+        let w = HWND(*window as *mut _);
+        let named = || name.as_ref().is_some_and(|n| *n == crate::clips::folder_name_from_title(&title_of(w)));
+        is_open(*window) && shown(w) && !unsafe { IsIconic(w) }.as_bool() && ((covers_monitor(w, false) && !is_maximized_app(style(w))) || named())
+    })
+}
+
+fn style(window: HWND) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW};
+    unsafe { GetWindowLongW(window, GWL_STYLE) as u32 }
+}
+
+fn title_of(window: HWND) -> String {
+    let mut title = [0u16; 256];
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(window, &mut title) };
+    String::from_utf16_lossy(&title[..n.max(0) as usize])
+}
+
+fn is_open(window: isize) -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(window as *mut _))) }.as_bool()
+}
+
+/// One look for the popup that replay is off, with the `game` being played.
+fn remind_of_off(reminder: &mut remind::Reminder, cfg: &Config, game: Option<(HWND, String)>) {
     let game = game.map(|(window, title)| remind::Front { window: window.0 as isize, name: crate::clips::folder_name_from_title(&title) });
-    let open = |window: isize| unsafe { IsWindow(Some(HWND(window as *mut _))) }.as_bool();
-    if let Some(now) = reminder.look(game, remind::standing(cfg.setup_done), remind::wanted(), open, Instant::now()) {
+    if let Some(now) = reminder.look(game, remind::standing(cfg.setup_done), remind::wanted(), is_open, Instant::now()) {
         let (kind, title, detail) = remind::popup(now, &cfg.hotkey_replay, crate::obs_install::find().is_none());
         crate::log::write(&format!("A game is open and instant replay is off ({now:?}): told the user."));
         crate::toast::show(kind, title, detail);
@@ -90,7 +142,7 @@ fn is_maximized_app(style: u32) -> bool {
 
 /// The window in front and its title, unless it's Windows' own (`SHELL`) or this app's.
 fn front_window() -> Option<(HWND, String)> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
     let window = crate::overlay::window_in_front();
     if window.is_invalid() {
         return None;
@@ -106,9 +158,7 @@ fn front_window() -> Option<(HWND, String)> {
     if SHELL.contains(&class.as_str()) {
         return None;
     }
-    let mut title = [0u16; 256];
-    let n = unsafe { GetWindowTextW(window, &mut title) };
-    Some((window, String::from_utf16_lossy(&title[..n.max(0) as usize])))
+    Some((window, title_of(window)))
 }
 
 /// Windows' own windows: the ones that come to the front on the way to the tray menu, and the ones
@@ -237,8 +287,7 @@ fn in_front(folder: &Path, work_area: bool) -> bool {
 
 /// `in_front` by the window alone: it covers its monitor (or `work_area`), or its name is a game's.
 fn window_is_game(folder: &Path, work_area: bool) -> bool {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowRect};
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
     let window = crate::overlay::window_in_front();
     if window.is_invalid() {
         return false;
@@ -250,15 +299,21 @@ fn window_is_game(folder: &Path, work_area: bool) -> bool {
     if class == "Progman" || class == "WorkerW" {
         return false;
     }
+    covers_monitor(window, work_area) || known_game(folder)
+}
+
+/// Whether `window` covers its monitor (or `work_area`).
+fn covers_monitor(window: HWND, work_area: bool) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     let mut rect = Default::default();
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     // The work area is inside the monitor, so a window covering the monitor covers it too.
-    let big = unsafe {
+    unsafe {
         GetWindowRect(window, &mut rect).is_ok()
             && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
             && covers(&rect, if work_area { &info.rcWork } else { &info.rcMonitor })
-    };
-    big || known_game(folder)
+    }
 }
 
 /// The window in front has a game's name: one with a game folder already, or that a clip was saved
@@ -332,6 +387,40 @@ mod tests {
         assert!(!is_maximized_app((WS_POPUP | WS_VISIBLE).0), "borderless");
         assert!(!is_maximized_app((WS_POPUP | WS_MAXIMIZE | WS_VISIBLE).0), "borderless, maximized");
         assert!(!is_maximized_app((WS_CAPTION | WS_VISIBLE).0));
+    }
+
+    /// A game counts behind this app too, while its window covers the monitor or keeps the name it's known
+    /// by; not once it's smaller with another name, minimized, hidden or closed. On windows of the
+    /// test's own, which stay hidden: it says itself that they're shown.
+    #[test]
+    fn a_game_stays_open_behind_the_app() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        let make = |style, (width, height)| unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Some Game"), style, 0, 0, width, height, None, None, None, None) }.unwrap();
+        let any_open = |games: &Games| super::any_open(games, |_| true);
+        let mut games = Games::new();
+        assert!(!any_open(&games));
+        let big = make(WS_POPUP, screen);
+        saw(&mut games, big.0 as isize, None);
+        assert!(any_open(&games), "covers the monitor");
+        assert!(!super::any_open(&games, shown), "hidden");
+        unsafe { SetWindowPos(big, None, 0, 0, 300, 200, SWP_NOACTIVATE | SWP_NOZORDER) }.unwrap();
+        assert!(!any_open(&games), "a browser that left full screen");
+        saw(&mut games, big.0 as isize, Some("Some Game".into()));
+        assert!(any_open(&games), "known by its name");
+        unsafe { SetWindowTextW(big, w!("Another page")) }.unwrap();
+        assert!(!any_open(&games), "it isn't that any more");
+        let min = make(WS_POPUP | WS_MINIMIZE, screen);
+        saw(&mut games, min.0 as isize, Some("Some Game".into()));
+        assert!(!any_open(&games), "minimized");
+        unsafe { DestroyWindow(min) }.unwrap();
+        let gone = make(WS_POPUP, screen);
+        saw(&mut games, gone.0 as isize, None);
+        assert!(any_open(&games));
+        unsafe { DestroyWindow(gone) }.unwrap();
+        assert!(!any_open(&games), "closed");
+        unsafe { DestroyWindow(big) }.unwrap();
     }
 
     /// A window saved from counts as a game while it keeps coming to the front, and stops an hour

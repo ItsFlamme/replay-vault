@@ -2,6 +2,18 @@
 
 Notable changes in each release. The app's What's new page is built from this file.
 
+## 0.3.3
+
+### Changed
+
+- Discord, 720p and vertical copies, and trims that make the video again, are made on the graphics card: 3 to 4 times faster on the NVIDIA card this was tested with, and with far less work for the processor. If the card can't, they're made as before.
+- While a game is open, copies are made the slower way as before, so they don't make the game stutter.
+
+### Fixed
+
+- Cancelling a copy, trim or montage while the PC is busy no longer crashes the app.
+- Cancel also works while the last part of a copy or montage is being written.
+
 ## 0.3.2
 
 ### Changed

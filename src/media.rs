@@ -2,10 +2,12 @@
 //! trimming. Trimming copies the video and audio as they are (no re-encode), so it's fast and
 //! lossless; cuts start on the keyframe at or before the chosen start. trim_mixed instead
 //! decodes the audio tracks and mixes them into one, with a volume per track, and export also
-//! re-encodes the video, smaller or cropped, for sharing.
+//! re-encodes the video, smaller or cropped, for sharing (on the graphics card alone where that works,
+//! see gpu).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use windows::Win32::Foundation::HMODULE;
@@ -15,6 +17,8 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::{GUID, HSTRING, Interface};
+
+mod gpu;
 
 /// Media Foundation times are in 100 ns units.
 const SEC: f64 = 10_000_000.0;
@@ -319,7 +323,7 @@ impl Card {
         let _trying = if self.proven {
             None
         } else {
-            let tried = crate::thumbs::CardTry::begin(&self.dir)?;
+            let tried = crate::thumbs::CardTry::begin(&self.dir, "card.try")?;
             self.misses += 1;
             Some(tried.ok_or_else(|| anyhow::anyhow!("the app ended twice in a row while first using it, so it's left alone until the next version").context(CardFault))?)
         };
@@ -346,15 +350,20 @@ impl Card {
             self.device = Some(video_device().context(CardFault)?);
         }
         let (_, manager) = self.device.as_ref().ok_or_else(|| anyhow::anyhow!("no device"))?;
-        unsafe {
-            let mut attrs = None;
-            MFCreateAttributes(&mut attrs, 2)?;
-            let attrs = attrs.ok_or_else(|| anyhow::anyhow!("no attributes"))?;
-            attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager)?;
-            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-            // The file just opened without the card, so it's not the file.
-            MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs).context(CardFault)
-        }
+        // The file just opened without the card, so it's not the file.
+        card_reader(path, manager).context(CardFault)
+    }
+}
+
+/// `reader`, decoding on the graphics card `manager` shares.
+fn card_reader(path: &Path, manager: &IMFDXGIDeviceManager) -> anyhow::Result<IMFSourceReader> {
+    unsafe {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 2)?;
+        let attrs = attrs.ok_or_else(|| anyhow::anyhow!("no attributes"))?;
+        attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager)?;
+        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        Ok(MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)?)
     }
 }
 
@@ -374,7 +383,7 @@ fn video_device() -> anyhow::Result<(ID3D11Device, IMFDXGIDeviceManager)> {
     }
 }
 
-/// The picture size of a video (its own `t`) that Card::still is for. Not one that's turned, has an odd
+/// The picture size of a video (its own `t`) that Card::still and gpu are for. Not one that's turned, has an odd
 /// size or is HDR: Windows' own conversion does those. Nor one with so few pixels a second (up to 720p at
 /// 30 fps) that it's as quick without the graphics card.
 fn card_size(t: &IMFMediaType) -> anyhow::Result<(usize, usize)> {
@@ -539,7 +548,7 @@ pub fn trim(src: &Path, dst: &Path, start: f64, end: f64, stop: &dyn Fn() -> boo
 /// trim by re-encoding: the video at the clip's own size and frame rate, track 1's sound.
 fn reencode_cut(src: &Path, dst: &Path, start: f64, end: f64, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     let p = probe(src)?;
-    gpu_else_cpu(dst, same_size(p.size, p.fps), stop, |e| remix(src, dst, start, end, &track1(p.tracks), Some(e), &|_| {}, stop))
+    gpu::COPIES.encode(src, dst, start, end, &track1(p.tracks), same_size(p.size, p.fps), &|_| {}, stop)
 }
 
 /// trim without re-encoding.
@@ -548,7 +557,7 @@ fn copy_cut(src: &Path, dst: &Path, start: f64, end: f64, stop: &dyn Fn() -> boo
     let end = end.min(length(&r)?);
     anyhow::ensure!(end > start, "the end has to come after the start");
     unsafe {
-        let w = sink_writer(dst, false)?;
+        let mut w = sink_writer(dst, false, None)?;
 
         // The first video and each audio track go across as they are. Other streams (a .mkv's
         // subtitles, a .mov's timecode) are left out: an MP4 can't take them.
@@ -576,7 +585,7 @@ fn copy_cut(src: &Path, dst: &Path, start: f64, end: f64, stop: &dyn Fn() -> boo
             out[i] = w.AddStream(t)?;
             w.SetInputMediaType(out[i], t, None)?;
         }
-        w.BeginWriting()?;
+        w.begin()?;
         // After a seek, video starts at the keyframe before `start` but audio only at `start`, so
         // the cut would open with up to 2 s of silence. Seeking again just past that keyframe
         // gets sound for the whole cut.
@@ -641,7 +650,7 @@ fn copy_cut(src: &Path, dst: &Path, start: f64, end: f64, stop: &dyn Fn() -> boo
             }
         }
         anyhow::ensure!(wrote > 0, "nothing in that range");
-        w.Finalize()?;
+        w.finish(dst, stop)?;
     }
     Ok(())
 }
@@ -698,7 +707,7 @@ fn mp4_reader(path: &Path) -> bool {
 /// Like trim, but the audio tracks are decoded, each scaled by `gains[i]` (by audio track order),
 /// and summed into one stereo AAC track at 192 kbps. Video is still copied without re-encoding.
 pub fn trim_mixed(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
-    remix(src, dst, start, end, gains, None, &|_| {}, stop)
+    remix(src, dst, start, end, gains, None, None, &|_| {}, stop).map(drop)
 }
 
 /// How a lopsided sound track gets back to the middle, keeping it stereo.
@@ -787,7 +796,7 @@ fn rewrite(src: &Path, dst: &Path, fixes: &[Option<Center>]) -> anyhow::Result<(
     let r = reader(src, false)?;
     let audio = audio_streams(&r, src);
     unsafe {
-        let w = sink_writer(dst, false)?;
+        let mut w = sink_writer(dst, false, None)?;
         // Video first, then the sound tracks in track order, as trim writes them.
         let mut types = Vec::new();
         while let Ok(t) = r.GetNativeMediaType(types.len() as u32, 0) {
@@ -814,7 +823,7 @@ fn rewrite(src: &Path, dst: &Path, fixes: &[Option<Center>]) -> anyhow::Result<(
             }
         }
         let video = video.ok_or_else(|| anyhow::anyhow!("the clip has no video"))?;
-        w.BeginWriting()?;
+        w.begin()?;
         // As in trim: the clip starts at its first video frame, and times shift by its decode time.
         let mut start: Option<(i64, i64)> = None; // (first video frame's time, base)
         let mut held: Vec<(usize, i64, IMFSample)> = Vec::new();
@@ -872,15 +881,28 @@ fn rewrite(src: &Path, dst: &Path, fixes: &[Option<Center>]) -> anyhow::Result<(
             }
         }
         anyhow::ensure!(start.is_some(), "the clip has no video frames");
-        w.Finalize()?;
+        w.finish(dst, &|| false)?;
     }
     Ok(())
 }
 
-/// trim_mixed, or with `enc` the video re-encoded to H.264 as it says. `progress` hears how far
-/// along it is (0 to 1) as video frames are encoded.
+/// What remix read and wrote of the video. Times are the clip's, in 100 ns units.
+struct Made {
+    /// Frames read, and of those kept.
+    seen: u32,
+    kept: u32,
+    /// Times of the first and last frame read and the last one kept.
+    first: i64,
+    last: i64,
+    last_kept: i64,
+    /// The time that's 0 in the new file.
+    base: i64,
+}
+
+/// trim_mixed, or with `enc` the video re-encoded to H.264 as it says, with `card` without its frames
+/// leaving the graphics card. `progress` hears how far along it is (0 to 1) as video frames are encoded.
 #[allow(clippy::too_many_arguments)]
-fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Option<&Encode>, progress: &dyn Fn(f32), stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
+fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Option<&Encode>, card: Option<&gpu::Gpu>, progress: &dyn Fn(f32), stop: &dyn Fn() -> bool) -> anyhow::Result<Made> {
     enum Out {
         Copy(u32),
         Mix(usize),
@@ -888,17 +910,24 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
         /// Not video or audio (subtitles, a timecode track), or a second video: left out.
         Skip,
     }
-    let r = reader(src, false)?;
+    let r = match card {
+        Some(card) => card.reader(src)?,
+        None => reader(src, false)?,
+    };
     let end = end.min(length(&r)?);
     anyhow::ensure!(end > start, "the end has to come after the start");
     unsafe {
-        let w = sink_writer(dst, enc.is_some_and(|e| e.hw))?;
+        let mut w = match card {
+            Some(card) => card.writer(dst)?,
+            None => sink_writer(dst, enc.is_some_and(|e| e.hw), None)?,
+        };
 
         // Video goes across as it is; each audio track is decoded for the mix.
         let audio = audio_streams(&r, src); // in track order, which is what gains[] follows
         let mut outs = Vec::new(); // by reader stream
         let mut video = None;
         let mut pace = None;
+        let mut scaler = None;
         let tracks = audio.len();
         let mut i = 0;
         while let Ok(t) = r.GetNativeMediaType(i, 0) {
@@ -911,7 +940,10 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
                 decode_to_float(&r, i)?;
                 outs.push(Out::Mix(track));
             } else if let Some(e) = enc.filter(|_| major == MFMediaType_Video && video.is_none()) {
-                decode_to_nv12(&r, i)?;
+                match card {
+                    Some(card) => card.decode(&r, i)?,
+                    None => decode_to_nv12(&r, i)?,
+                }
                 let o = w.AddStream(&video_type(e, true)?)?;
                 w.SetInputMediaType(o, &video_type(e, false)?, None)?;
                 video = Some(i as usize);
@@ -938,12 +970,15 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
         } else {
             None
         };
-        w.BeginWriting()?;
+        w.begin()?;
         // After a seek, video starts at the keyframe before `start` but audio only at `start`, so
         // the cut would open with up to 2 s of silence. Finding that keyframe and seeking again
         // just past it gets sound for the whole cut.
         seek(&r, start)?;
         let keyframe = loop {
+            if card.is_some() {
+                break gpu::keyframe(src, start)?;
+            }
             let (mut idx, mut flags, mut ts, mut sample) = (0u32, 0u32, 0i64, None);
             r.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
             if idx as usize == video {
@@ -971,7 +1006,23 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
                     if !pace.keep(ts - first) {
                         return Ok(false);
                     }
-                    w.WriteSample(o, &reframe(&r, video as u32, s, e, ts - m.base)?)?;
+                    let frame = match card {
+                        Some(card) => {
+                            if scaler.is_none() {
+                                scaler = Some(card.scaler(&r.GetCurrentMediaType(video as u32)?, e)?);
+                            }
+                            let scaler = scaler.as_ref().ok_or_else(|| anyhow::anyhow!("no scaler"))?;
+                            scaler.sample(s, ts - m.base, stop)?
+                        }
+                        None => reframe(&r, video as u32, s, e, ts - m.base)?,
+                    };
+                    w.WriteSample(o, &frame)?;
+                    // The writer holds on to frames until there's sound as far, and the card has only a few: where
+                    // the sound ends early, starts late or has a hole, it's told not to wait.
+                    let quiet_to = ts - m.base - (SEC / 2.0) as i64;
+                    if let Some(mixed) = mixed.filter(|_| card.is_some() && (m.next as f64 * SEC / RATE as f64) < quiet_to as f64) {
+                        w.SendStreamTick(mixed, quiet_to)?;
+                    }
                     progress(((ts - first) as f64 / (end_t - first).max(1) as f64) as f32);
                     Ok(true)
                 }
@@ -987,7 +1038,7 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
         let mut mixer: Option<Mixer> = None;
         let mut first = 0;
         let mut held: Vec<(usize, i64, IMFSample)> = Vec::new();
-        let mut wrote = 0u32;
+        let (mut seen, mut wrote, mut last, mut last_kept) = (0u32, 0u32, 0, 0);
         while done.iter().any(|d| !d) {
             anyhow::ensure!(!stop(), "stopped");
             let (mut idx, mut flags, mut ts, mut sample) = (0u32, 0u32, 0i64, None);
@@ -1001,17 +1052,26 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
             // (0x80004005).
             let past_end = sample.is_some() && ts > end_t;
             if let Some(sample) = sample.filter(|_| !past_end && !done[s]) {
+                if s == video {
+                    (seen, last) = (seen + 1, last.max(ts));
+                }
                 if s == video && mixer.is_none() {
+                    if card.is_some() {
+                        // The card can give the first one an earlier time than it has.
+                        ts = ts.max(keyframe);
+                    }
                     first = ts;
                     let mut m = Mixer::new(tracks, timeline_start(&sample, ts));
                     for (hs, hts, hsample) in held.drain(..) {
                         put(&mut m, first, &outs[hs], hts, &hsample)?;
                     }
                     put(&mut m, first, &outs[s], ts, &sample)?;
-                    wrote += 1;
+                    (wrote, last_kept) = (wrote + 1, ts);
                     mixer = Some(m);
                 } else if let Some(m) = &mut mixer {
-                    wrote += put(m, first, &outs[s], ts, &sample)? as u32;
+                    if put(m, first, &outs[s], ts, &sample)? {
+                        (wrote, last_kept) = (wrote + 1, last_kept.max(ts));
+                    }
                 } else {
                     held.push((s, ts, sample));
                 }
@@ -1034,9 +1094,9 @@ fn remix(src: &Path, dst: &Path, start: f64, end: f64, gains: &[f32], enc: Optio
             (0..tracks).for_each(|t| m.end(t));
             write_mix(&w, mixed, m, gains)?;
         }
-        w.Finalize()?;
+        w.finish(dst, stop)?;
+        Ok(Made { seen, kept: wrote, first, last, last_kept, base: mixer.map_or(first, |m| m.base) })
     }
-    Ok(())
 }
 
 /// Picks the frames to keep of a video at `from` frames a second to bring it down to `to`.
@@ -1171,7 +1231,7 @@ pub fn export(src: &Path, dst: &Path, share: Share, progress: &dyn Fn(f32), stop
     let (secs, gains) = (p.secs, track1(p.tracks));
     let mut e = plan(share, p.size.0, p.size.1, p.fps.unwrap_or(60.0), secs)?;
     for again in [false, true] {
-        gpu_else_cpu(dst, e, stop, |e| remix(src, dst, 0.0, secs, &gains, Some(e), progress, stop))?;
+        gpu::COPIES.encode(src, dst, 0.0, secs, &gains, e, progress, stop)?;
         let Some(limit) = share.limit_mb().map(|mb| mb * 1_000_000) else { break };
         let got = std::fs::metadata(dst)?.len();
         if got <= limit {
@@ -1304,17 +1364,134 @@ fn gpu_else_cpu(dst: &Path, mut e: Encode, stop: &dyn Fn() -> bool, encode: impl
 }
 
 
-/// A sink writer for `dst`, with the graphics card's encoders allowed when `hw`.
-unsafe fn sink_writer(dst: &Path, hw: bool) -> anyhow::Result<IMFSinkWriter> {
+/// A sink writer for `dst`, with the graphics card's encoders allowed when `hw`, and taking frames that
+/// are on the card `manager` shares.
+unsafe fn sink_writer(dst: &Path, hw: bool, manager: Option<&IMFDXGIDeviceManager>) -> anyhow::Result<Writer> {
     unsafe {
         let mut attrs = None;
-        MFCreateAttributes(&mut attrs, 2)?;
+        MFCreateAttributes(&mut attrs, 3)?;
         let attrs = attrs.ok_or_else(|| anyhow::anyhow!("no attributes"))?;
         attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        if let Some(manager) = manager {
+            attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, manager)?;
+        }
         if hw {
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
         }
-        Ok(MFCreateSinkWriterFromURL(&HSTRING::from(dst.as_os_str()), None, &attrs)?)
+        Ok(Writer { w: Some(MFCreateSinkWriterFromURL(&HSTRING::from(dst.as_os_str()), None, &attrs)?), hw, encoders: Vec::new() })
+    }
+}
+
+/// How many seconds the encoder gets for its last frames: of a copy that's given up, which takes well under one
+/// even on a busy PC, and of a whole one while its file doesn't grow, as a slow drive can take minutes.
+const LET_GO: u32 = 3;
+const LAST_FRAMES: u32 = 60;
+
+/// A sink writer that can be dropped at any point. A graphics card's encoder works on threads of its own, and
+/// NVIDIA's crashes the app when it goes while it has frames. Only Finalize waits for those: after a Flush it
+/// can hang, and shutting the encoder down crashes too.
+struct Writer {
+    /// None once it ended.
+    w: Option<IMFSinkWriter>,
+    /// Its encoder can be the graphics card's.
+    hw: bool,
+    /// Its encoders and converters, once it began.
+    encoders: Vec<IMFTransform>,
+}
+
+impl std::ops::Deref for Writer {
+    type Target = IMFSinkWriter;
+    fn deref(&self) -> &IMFSinkWriter {
+        let Some(w) = &self.w else { unreachable!("only finish and drop end it") };
+        w
+    }
+}
+
+impl Writer {
+    /// BeginWriting.
+    fn begin(&mut self) -> anyhow::Result<()> {
+        unsafe { self.BeginWriting()? };
+        if self.hw {
+            // Now, as it doesn't tell once a write failed.
+            let w: IMFSinkWriterEx = self.cast()?;
+            let nth = |stream, i| {
+                let mut t = None;
+                unsafe { w.GetTransformForStream(stream, i, None, &mut t) }.ok().and(t)
+            };
+            // Of the video and the sound.
+            self.encoders = (0..2).flat_map(|stream| (0..).map_while(move |i| nth(stream, i))).collect();
+        }
+        Ok(())
+    }
+
+    /// Finalize: the file, `dst`, is whole.
+    fn finish(self, dst: &Path, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
+        self.finish_within(LAST_FRAMES, dst, stop)
+    }
+
+    /// finish, giving up once the file hasn't grown for `secs` seconds.
+    fn finish_within(mut self, secs: u32, dst: &Path, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
+        if !self.hw {
+            unsafe { self.Finalize()? };
+            return Ok(());
+        }
+        let len = || std::fs::metadata(dst).ok().map(|m| m.len());
+        let (mut was, mut still) = (len(), 0);
+        let ended = self.end(|| {
+            let now = len();
+            still = if now == was { still + 1 } else { 0 };
+            was = now;
+            still < secs && !stop()
+        });
+        let Some(ended) = ended else {
+            anyhow::ensure!(!stop(), "stopped");
+            return Err(anyhow::anyhow!("the encoder is stuck at the end").context(CardFault));
+        };
+        Ok(ended?)
+    }
+
+    /// Finalizes it and lets go of it, on a thread that a stuck encoder can keep; None once `wait`, asked each
+    /// second, gives up on it.
+    fn end(&mut self, mut wait: impl FnMut() -> bool) -> Option<windows::core::Result<()>> {
+        struct Sent(IMFSinkWriter, Vec<IMFTransform>);
+        // Media Foundation's objects can be used from any thread.
+        unsafe impl Send for Sent {}
+        let sent = Sent(self.w.take()?, std::mem::take(&mut self.encoders));
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = init();
+            let Sent(w, encoders) = { sent };
+            let got = unsafe { w.Finalize() };
+            drop(w);
+            // Once a write failed (a full disk, say) this fails at once too, without waiting for the frames: the
+            // encoder is never let go of then.
+            if got.as_ref().is_err_and(|e| e.code() != MF_E_SINK_NO_SAMPLES_PROCESSED) {
+                std::mem::forget(encoders);
+            } else {
+                drop(encoders);
+            }
+            let _ = done.send(got);
+        });
+        // One at a time, as the clock goes on while the PC sleeps.
+        loop {
+            match ended.recv_timeout(Duration::from_secs(1)) {
+                Ok(got) => return Some(got),
+                Err(_) if !wait() => return None,
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if self.hw {
+            let mut left = LET_GO;
+            self.end(|| {
+                left -= 1;
+                left > 0
+            });
+        }
     }
 }
 
@@ -1356,12 +1533,12 @@ fn join_as(parts: &[Part], lens: &[f64], dst: &Path, e: &Encode, fades: bool, mu
     };
     let music_end = sound_at(total);
     unsafe {
-        let w = sink_writer(dst, e.hw)?;
+        let mut w = sink_writer(dst, e.hw, None)?;
         let vo = w.AddStream(&video_type(e, true)?)?;
         w.SetInputMediaType(vo, &video_type(e, false)?, None)?;
         let ao = w.AddStream(&audio_type(true)?)?;
         w.SetInputMediaType(ao, &audio_type(false)?, None)?;
-        w.BeginWriting()?;
+        w.begin()?;
         // Writes a part's sound at frame `at` of the output: faded, with the music (looped, then
         // faded out at the very end) mixed in. `part` is where the part's sound starts and its length.
         let mut sound = |pcm: &mut [f32], at: u64, part: (u64, u64)| -> anyhow::Result<()> {
@@ -1492,7 +1669,7 @@ fn join_as(parts: &[Part], lens: &[f64], dst: &Path, e: &Encode, fades: bool, mu
             pour(&mut mixer, &mut heard, true)?;
             done += n;
         }
-        w.Finalize()?;
+        w.finish(dst, stop)?;
     }
     Ok(())
 }
@@ -1968,6 +2145,8 @@ impl AudioSource {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use windows::core::{Ref, Result};
+
     use super::*;
 
     /// Even enough tracks are left alone; a lopsided one has its quiet side raised (never the loud
@@ -2023,7 +2202,7 @@ pub(crate) mod tests {
             (y as u8, u as u8, v as u8)
         };
         let (ww, hh) = (640usize, 360usize);
-        synth_with(dst, (640, 360), secs, fps, sound, &|f, px| {
+        synth_with(dst, (640, 360), secs, fps, &[(0, secs)][..sound as usize], &|f, px| {
             let bar = (f * 8) % ww;
             for y in 0..hh {
                 for x in 0..ww {
@@ -2051,9 +2230,14 @@ pub(crate) mod tests {
     pub(crate) type Scene<'a> = &'a dyn Fn(usize, usize, usize) -> (u8, u8);
 
     /// A made-up clip of `scene`, like synth_clip, with a keyframe every 2 s as the recorder has.
-    pub(crate) fn synth_scene(dst: &Path, (w, h): (u32, u32), secs: u32, fps: u32, sound: bool, scene: Scene) {
+    pub(crate) fn synth_scene(dst: &Path, size: (u32, u32), secs: u32, fps: u32, sound: bool, scene: Scene) {
+        synth_sounds(dst, size, secs, fps, &[(0, secs)][..sound as usize], scene);
+    }
+
+    /// synth_scene with sound only from and to these seconds.
+    pub(crate) fn synth_sounds(dst: &Path, (w, h): (u32, u32), secs: u32, fps: u32, sounds: &[(u32, u32)], scene: Scene) {
         let (ww, hh) = (w as usize, h as usize);
-        synth_with(dst, (w, h), secs, fps, sound, &|f, px| {
+        synth_with(dst, (w, h), secs, fps, sounds, &|f, px| {
             let (luma, colour) = px.split_at_mut(ww * hh);
             for (i, v) in luma.iter_mut().enumerate() {
                 *v = scene(f, i % ww, i / ww).0;
@@ -2064,17 +2248,17 @@ pub(crate) mod tests {
         });
     }
 
-    /// `draw` fills frame `f`'s NV12 pixels.
-    fn synth_with(dst: &Path, (width, height): (u32, u32), secs: u32, fps: u32, sound: bool, draw: &dyn Fn(usize, &mut [u8])) {
+    /// `draw` fills frame `f`'s NV12 pixels; `sounds` are the seconds from and to that have sound.
+    fn synth_with(dst: &Path, (width, height): (u32, u32), secs: u32, fps: u32, sounds: &[(u32, u32)], draw: &dyn Fn(usize, &mut [u8])) {
         init().unwrap();
         let e = Encode { crop: [0, 0, width, height], width, height, fps: fps as f64, kbps: 1500 * (width * height / 230_400), hw: false };
         unsafe {
-            let w = sink_writer(dst, false).unwrap();
+            let w = sink_writer(dst, false, None).unwrap();
             let h264 = video_type(&e, true).unwrap();
             h264.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, 2 * fps).unwrap();
             let v = w.AddStream(&h264).unwrap();
             w.SetInputMediaType(v, &video_type(&e, false).unwrap(), None).unwrap();
-            let a = sound.then(|| {
+            let a = (!sounds.is_empty()).then(|| {
                 let a = w.AddStream(&audio_type(true).unwrap()).unwrap();
                 w.SetInputMediaType(a, &audio_type(false).unwrap(), None).unwrap();
                 a
@@ -2086,13 +2270,14 @@ pub(crate) mod tests {
                 let t = (f as f64 * SEC / fps as f64) as i64;
                 w.WriteSample(v, &nv12_sample(&px, &e, t, 1.0).unwrap()).unwrap();
             }
-            let total = if sound { secs as u64 * RATE as u64 } else { 0 };
-            let mut at = 0u64;
-            while at < total {
-                let k = (total - at).min(4800);
-                let pcm: Vec<f32> = (at..at + k).flat_map(|s| [0.05 * (s as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin(); 2]).collect();
-                write_pcm(&w, a.unwrap(), at, &pcm).unwrap();
-                at += k;
+            for &(from, to) in sounds {
+                let (mut at, total) = (from as u64 * RATE as u64, to as u64 * RATE as u64);
+                while at < total {
+                    let k = (total - at).min(4800);
+                    let pcm: Vec<f32> = (at..at + k).flat_map(|s| [0.05 * (s as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin(); 2]).collect();
+                    write_pcm(&w, a.unwrap(), at, &pcm).unwrap();
+                    at += k;
+                }
             }
             w.Finalize().unwrap();
         }
@@ -2459,7 +2644,7 @@ pub(crate) mod tests {
     }
 
     /// The times of a clip's video frames, in seconds.
-    fn frame_times(path: &Path) -> Vec<f64> {
+    pub(super) fn frame_times(path: &Path) -> Vec<f64> {
         let r = reader(path, false).unwrap();
         let mut times = Vec::new();
         loop {
@@ -2506,7 +2691,7 @@ pub(crate) mod tests {
             let (src, dst) = (std::env::temp_dir().join(format!("rv-pace-{fps}.mp4")), std::env::temp_dir().join(format!("rv-pace-{fps}-30.mp4")));
             synth(&src, 3, [60, 120, 200], true, fps);
             let e = Encode { fps: 30.0, hw: false, ..same_size((640, 360), None) };
-            remix(&src, &dst, 0.0, 3.0, &[1.0], Some(&e), &|_| {}, &|| false).unwrap();
+            remix(&src, &dst, 0.0, 3.0, &[1.0], Some(&e), None, &|_| {}, &|| false).unwrap();
             let times = frame_times(&dst);
             assert!((89..=91).contains(&times.len()), "{} frames in 3 s from {fps} fps", times.len());
             // As even as the clip's own frames allow.
@@ -2721,11 +2906,118 @@ pub(crate) mod tests {
 
     /// A 1080p clip whose frames each have a white block in another place, 3 s at 30 fps, over a
     /// scene with colour.
-    fn hd_clip(dst: &Path) {
+    pub(super) fn hd_clip(dst: &Path) {
         synth_scene(dst, (1920, 1080), 3, 30, false, &|f, x, y| {
             let block = (x / 120, y / 180) == (f % 16, f / 16);
             (if block { 235 } else { 40 + (x / 16) as u8 }, if x < 960 { 100 } else { 150 })
         });
+    }
+
+    /// A writer whose encoder never finishes, over a real one.
+    #[windows::core::implement(IMFSinkWriter)]
+    struct Stuck {
+        _real: Writer,
+        free: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    #[allow(non_snake_case)]
+    impl IMFSinkWriter_Impl for Stuck_Impl {
+        fn AddStream(&self, _: Ref<IMFMediaType>) -> Result<u32> {
+            Ok(0)
+        }
+        fn SetInputMediaType(&self, _: u32, _: Ref<IMFMediaType>, _: Ref<IMFAttributes>) -> Result<()> {
+            Ok(())
+        }
+        fn BeginWriting(&self) -> Result<()> {
+            Ok(())
+        }
+        fn WriteSample(&self, _: u32, _: Ref<IMFSample>) -> Result<()> {
+            Ok(())
+        }
+        fn SendStreamTick(&self, _: u32, _: i64) -> Result<()> {
+            Ok(())
+        }
+        fn PlaceMarker(&self, _: u32, _: *const core::ffi::c_void) -> Result<()> {
+            Ok(())
+        }
+        fn NotifyEndOfSegment(&self, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn Flush(&self, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn Finalize(&self) -> Result<()> {
+            let _ = self.free.lock().unwrap().recv();
+            Ok(())
+        }
+        fn GetServiceForStream(&self, _: u32, _: *const GUID, _: *const GUID, _: *mut *mut core::ffi::c_void) -> Result<()> {
+            Ok(())
+        }
+        fn GetStatistics(&self, _: u32, _: *mut MF_SINK_WRITER_STATISTICS) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A stuck encoder holds up neither the app nor the next try.
+    #[test]
+    fn a_stuck_encoder_is_left_behind() {
+        init().unwrap();
+        let dst = std::env::temp_dir().join(format!("rv-stuck-{}.mp4", crate::config::random_hex()));
+        let e = Encode { crop: [0, 0, 640, 360], width: 640, height: 360, fps: 30.0, kbps: 1000, hw: false };
+        let begin = || unsafe {
+            let w = sink_writer(&dst, false, None).unwrap();
+            let o = w.AddStream(&video_type(&e, true).unwrap()).unwrap();
+            w.SetInputMediaType(o, &video_type(&e, false).unwrap(), None).unwrap();
+            w.BeginWriting().unwrap();
+            w
+        };
+        let (free, held) = std::sync::mpsc::channel();
+        let w = Writer { w: Some(Stuck { _real: begin(), free: held.into() }.into()), hw: true, encoders: Vec::new() };
+        let since = std::time::Instant::now();
+        drop(w);
+        assert!(since.elapsed() < Duration::from_secs(10), "{:?}", since.elapsed());
+        // Its file can go all the same, and the next try can make one there.
+        std::fs::remove_file(&dst).unwrap();
+        drop(begin());
+        drop(free);
+        std::fs::remove_file(&dst).unwrap();
+    }
+
+    /// A whole copy gets all the time it needs while its file grows, and no more once it doesn't, or once it's
+    /// cancelled.
+    #[test]
+    fn a_slow_drive_is_not_a_stuck_encoder() {
+        init().unwrap();
+        let dst = std::env::temp_dir().join(format!("rv-slow-{}.mp4", crate::config::random_hex()));
+        std::fs::write(&dst, b"0").unwrap();
+        // The fake never writes to its real writer, whose file is another one.
+        let real = dst.with_extension("real.mp4");
+        let writer = |held: std::sync::mpsc::Receiver<()>| {
+            let w = unsafe { sink_writer(&real, false, None) }.unwrap();
+            Writer { w: Some(Stuck { _real: w, free: held.into() }.into()), hw: true, encoders: Vec::new() }
+        };
+        let (free, held) = std::sync::mpsc::channel();
+        let grow = std::thread::spawn({
+            let dst = dst.clone();
+            move || {
+                for n in 1..15 {
+                    std::thread::sleep(Duration::from_millis(500));
+                    std::fs::write(&dst, vec![0; n * 10]).unwrap();
+                }
+                drop(free);
+            }
+        });
+        writer(held).finish_within(3, &dst, &|| false).unwrap();
+        grow.join().unwrap();
+        let (free, held) = std::sync::mpsc::channel();
+        let e = writer(held).finish_within(2, &dst, &|| false).unwrap_err();
+        assert!(e.is::<CardFault>(), "{e:#}");
+        drop(free);
+        let (free, held) = std::sync::mpsc::channel();
+        assert_eq!(writer(held).finish_within(60, &dst, &|| true).unwrap_err().to_string(), "stopped");
+        drop(free);
+        std::fs::remove_file(&dst).unwrap();
+        let _ = std::fs::remove_file(&real);
     }
 
     /// A Card with a folder of its own.
@@ -2735,7 +3027,7 @@ pub(crate) mod tests {
     }
 
     /// The most any colour of any pixel differs, and the mean.
-    fn differ(a: &Frame, b: &Frame) -> (u8, f64) {
+    pub(super) fn differ(a: &Frame, b: &Frame) -> (u8, f64) {
         assert_eq!((a.width, a.height, a.rgba.len()), (b.width, b.height, b.rgba.len()));
         let d = || a.rgba.iter().zip(&b.rgba).map(|(a, b)| a.abs_diff(*b));
         (d().max().unwrap(), d().map(f64::from).sum::<f64>() / a.rgba.len() as f64)
@@ -2746,10 +3038,7 @@ pub(crate) mod tests {
     /// elsewhere, which differs by far more. Skipped on a PC with no such card.
     #[test]
     fn card_stills_match() {
-        init().unwrap();
-        if let Err(e) = video_device() {
-            // Straight to stderr: the test runner hides what a passing test prints.
-            let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("card_stills_match SKIPPED, no video device: {e:#}\n").as_bytes());
+        if !gpu::tests::card("card_stills_match") {
             return;
         }
         let src = std::env::temp_dir().join(format!("rv-card-{}.mp4", crate::config::random_hex()));
@@ -2843,7 +3132,7 @@ pub(crate) mod tests {
         let src = std::env::temp_dir().join(format!("rv-card-twice-{}.mp4", crate::config::random_hex()));
         hd_clip(&src);
         for _ in 0..2 {
-            crate::thumbs::CardTry::begin(&dir).unwrap().unwrap().cut_short();
+            crate::thumbs::CardTry::begin(&dir, "card.try").unwrap().unwrap().cut_short();
         }
         assert_eq!(differ(&card.frame(&src, 1.0, 160).unwrap(), &frame(&src, 1.0, 160).unwrap()), (0, 0.0));
         assert!(card.off && !card.held());
